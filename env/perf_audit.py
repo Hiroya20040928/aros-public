@@ -1,0 +1,188 @@
+"""AROS の性能監査（決定論的．LLM を使わない）．Claude Code の会話の記録（~/.claude/projects）から実測する．
+使い方：python -X utf8 perf_audit.py [--days 1] [--root <記録のフォルダ>] [--out <出力フォルダ>] [--theme <テーマのフォルダ>] [--json]
+測るもの（12/14 ユーザーの指示 1〜10 に対応）：
+- 主管（ユーザーが開いた会話）と内部エージェント（subagents/）を分けた入力・キャッシュ読み・キャッシュ書き・出力のトークン
+- 使用枠への重み付きの量（入力 1，キャッシュ書き 1.25，キャッシュ読み 0.1，出力 5．Anthropic の価格比）
+- 文脈の大きさの推移（1 応答ごとの入力系の合計），交代の目安（既定 120k＝200k の 60 %）を超えた応答の数，要約（compact）の回数
+- キャッシュの効き（読み／入力系），作り直し（2 応答目以降でキャッシュ書きが 50k 超）の回数と直前の空き時間
+- 同じファイルの読み直し，内部エージェントの起動（役割・モデル），同時に動いた内部エージェントの最大数
+- 応答の間の 5 分を超える空き（待ち）と実働時間
+ファイルごとの集計は大きさと時刻が同じなら使い回す（入力のハッシュで変わった所だけ再計算：UD-053）．"""
+import argparse, datetime, glob, json, os, sys, time
+from collections import Counter, defaultdict
+
+W = {"input": 1.0, "cache_write": 1.25, "cache_read": 0.1, "output": 5.0}
+ROT = int(os.environ.get("AROS_PERF_ROTATE_TOKENS", "120000"))
+VER = 4
+
+
+def ts(t):
+    try: return datetime.datetime.fromisoformat(str(t).replace("Z", "+00:00")).timestamp()
+    except Exception: return None
+
+
+KEYS = ("turns", "input", "cache_read", "cache_write", "output", "over_rot", "compacts", "cache_breaks", "reads", "reread", "user_prompts", "busy_s", "idle_s")
+
+
+def _day(t): return datetime.datetime.fromtimestamp(t).strftime("%Y-%m-%d") if t else "不明"
+
+
+def summarize(path, st=None):
+    """前回の続き（st["offset"]）から読み，日ごとの集計（st["days"]）に足す．記録は追記だけなので増えた分だけ読めばよい"""
+    st = st or {"path": path.replace("\\", "/"), "sub": "/subagents/" in path.replace("\\", "/"), "offset": 0, "seen": [], "files": {},
+                "last_t": None, "turn_no": 0, "cwd": None, "days": {}, "t0": None, "t1": None}
+    seen, files = set(st["seen"]), Counter(st["files"])
+    with open(path, "rb") as f:
+        f.seek(st["offset"])
+        for raw in f:
+            if not raw.endswith(b"\n"): break  # 書きかけの行は次回に読む
+            st["offset"] += len(raw)
+            if b'"type"' not in raw: continue
+            try: o = json.loads(raw.decode("utf-8", "replace"))
+            except Exception: continue
+            if o.get("cwd") and not st["cwd"]: st["cwd"] = o["cwd"]
+            t = ts(o.get("timestamp"))
+            if t: st["t0"] = t if st["t0"] is None else min(st["t0"], t); st["t1"] = t if st["t1"] is None else max(st["t1"], t)
+            D = st["days"].setdefault(_day(t or st["last_t"]), {k: 0 for k in KEYS} | {"ctx_max": 0, "models": {}, "agents": {}, "agent_models": {}, "tools": {}, "break_gaps": [], "ctx_series": []})
+            if o.get("isCompactSummary"): D["compacts"] += 1
+            ty = o.get("type"); m = o.get("message") or {}
+            if ty == "user" and not o.get("isMeta") and not o.get("isSidechain") and isinstance(m.get("content"), str): D["user_prompts"] += 1
+            if ty != "assistant": continue
+            for c in m.get("content") or []:
+                if isinstance(c, dict) and c.get("type") == "tool_use":
+                    n = c.get("name", ""); D["tools"][n] = D["tools"].get(n, 0) + 1; inp = c.get("input") or {}
+                    if n == "Read":
+                        D["reads"] += 1; fp = str(inp.get("file_path", "")) + "|" + str(inp.get("offset", "")); files[fp] += 1
+                        if files[fp] > 1: D["reread"] += 1
+                    if n in ("Agent", "Task"):
+                        a = inp.get("subagent_type") or "general-purpose"; D["agents"][a] = D["agents"].get(a, 0) + 1
+                        mm = inp.get("model") or "既定"; D["agent_models"][mm] = D["agent_models"].get(mm, 0) + 1
+            u = m.get("usage"); mid = m.get("id")
+            if not u or mid in seen: continue
+            seen.add(mid); st["turn_no"] += 1; D["turns"] += 1; mo = m.get("model", "?"); D["models"][mo] = D["models"].get(mo, 0) + 1
+            i, cr, cw, out = (u.get("input_tokens") or 0), (u.get("cache_read_input_tokens") or 0), (u.get("cache_creation_input_tokens") or 0), (u.get("output_tokens") or 0)
+            D["input"] += i; D["cache_read"] += cr; D["cache_write"] += cw; D["output"] += out
+            ctx = i + cr + cw; D["ctx_max"] = max(D["ctx_max"], ctx)
+            if ctx > ROT: D["over_rot"] += 1
+            if st["turn_no"] > 1 and cw > 50000:
+                D["cache_breaks"] += 1
+                if st["last_t"] and t and len(D["break_gaps"]) < 50: D["break_gaps"].append(round(t - st["last_t"]))
+            if t:
+                if st["last_t"]:
+                    g = t - st["last_t"]; D["busy_s" if g <= 300 else "idle_s"] += g
+                st["last_t"] = t
+            if st["turn_no"] % 10 == 1 and len(D["ctx_series"]) < 150: D["ctx_series"].append([round(t) if t else None, ctx])
+    st["seen"] = list(seen)[-20000:]; st["files"] = dict(files)
+    return st
+
+
+def window(st, days_set):
+    """日ごとの集計から，対象の日だけを合わせた 1 本の要約を作る"""
+    s = {k: 0 for k in KEYS} | {"path": st["path"], "sub": st["sub"], "cwd": st["cwd"], "ctx_max": 0, "models": Counter(), "agents": Counter(),
+                                 "agent_models": Counter(), "tools": Counter(), "break_gaps": [], "ctx_series": [], "t0": None, "t1": None}
+    for d, D in st["days"].items():
+        if d not in days_set: continue
+        for k in KEYS: s[k] += D[k]
+        s["ctx_max"] = max(s["ctx_max"], D["ctx_max"]); s["break_gaps"] += D["break_gaps"]; s["ctx_series"] += D["ctx_series"]
+        for k in ("models", "agents", "agent_models", "tools"): s[k].update(D[k])
+    s["t0"], s["t1"] = st["t0"], st["t1"]
+    return s if s["turns"] or s["user_prompts"] else None
+
+
+def weighted(s): return sum(W[k] * s[k] for k in W)
+
+
+def max_parallel(subs):
+    ev = sorted([(x["t0"], 1) for x in subs if x["t0"]] + [(x["t1"], -1) for x in subs if x["t1"]])
+    cur = best = 0
+    for _, d in ev: cur += d; best = max(best, cur)
+    return best
+
+
+def audit(root, days, cache_path=None, theme=None):
+    lim = time.time() - days * 86400
+    days_set = {_day(lim + i * 3600) for i in range(int(days * 24) + 1)} | {_day(time.time())}
+    fs = [f for f in glob.glob(os.path.join(root, "*", "*.jsonl")) + glob.glob(os.path.join(root, "*", "*", "subagents", "*.jsonl")) if os.path.getmtime(f) >= lim]
+    cache = {}
+    if cache_path and os.path.exists(cache_path):
+        try: cache = json.load(open(cache_path, encoding="utf-8"))
+        except Exception: cache = {}
+    S, t_start, hit = [], time.time(), 0
+    for f in fs:
+        c = cache.get(f)
+        if c and c.get("_v") == VER and c["st"]["offset"] <= os.path.getsize(f): hit += 1; stt = summarize(f, c["st"])
+        else: stt = summarize(f)
+        cache[f] = {"_v": VER, "st": stt}
+        w = window(stt, days_set)
+        if w: S.append(w)
+    if cache_path:
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        tmp = cache_path + ".tmp"; json.dump(cache, open(tmp, "w", encoding="utf-8"), ensure_ascii=False); os.replace(tmp, cache_path)
+    if theme:
+        tn = os.path.normcase(os.path.abspath(theme)); S = [s for s in S if s["cwd"] and (os.path.normcase(os.path.abspath(s["cwd"])) + os.sep).startswith(tn + os.sep)]
+    main = [s for s in S if not s["sub"]]; subs = [s for s in S if s["sub"]]
+    def tot(L):
+        d = {k: sum(x[k] for x in L) for k in ("input", "cache_read", "cache_write", "output", "turns", "reads", "reread", "cache_breaks", "over_rot", "compacts", "user_prompts")}
+        d["weighted"] = round(sum(weighted(x) for x in L)); ins = d["input"] + d["cache_read"] + d["cache_write"]
+        d["cache_hit"] = round(d["cache_read"] / ins, 3) if ins else None; d["sessions"] = len(L)
+        d["busy_h"] = round(sum(x["busy_s"] for x in L) / 3600, 2); d["idle_h"] = round(sum(x["idle_s"] for x in L) / 3600, 2)
+        return d
+    TM, TS = tot(main), tot(subs)
+    models = defaultdict(lambda: [0, 0]); role_model = Counter(); agents = Counter()
+    for x in S:
+        for m, n in x["models"].items(): models[m][1 if x["sub"] else 0] += n
+        for a, n in x["agents"].items(): agents[a] += n
+        for m, n in x["agent_models"].items(): role_model[m] += n
+    top = sorted(main, key=weighted, reverse=True)[:8]
+    flags = []
+    for x in main:
+        name = os.path.basename(x["path"])[:8] + "（" + (os.path.basename(x["cwd"] or "") or "?") + "）"
+        if x["over_rot"] >= 20: flags.append(f"主管の肥大化：{name} が交代の目安 {ROT:,} を超えた応答 {x['over_rot']} 回，最大 {x['ctx_max']:,}，要約 {x['compacts']} 回．交代（aros.py rotate）で新しい会話へ移る")
+        ins = x["input"] + x["cache_read"] + x["cache_write"]
+        if x["turns"] >= 50 and ins and x["cache_read"] / ins < 0.8: flags.append(f"キャッシュの効きが低い：{name} {x['cache_read'] / ins:.0%}（作り直し {x['cache_breaks']} 回．空き時間 5 分超で失効が主因か：{sorted(x['break_gaps'])[-3:]} 秒）")
+        if x["reads"] >= 20 and x["reread"] / x["reads"] > 0.25: flags.append(f"重複読み込み：{name} 読み {x['reads']} 回のうち再読 {x['reread']} 回")
+    mp = max_parallel(subs)
+    if mp > 4: flags.append(f"内部エージェントの同時実行が最大 {mp}（推奨の上限 4 を超える）")
+    if TS["weighted"] and TM["weighted"] and TS["weighted"] > 1.5 * TM["weighted"]: flags.append(f"内部エージェントの消費が主管の {TS['weighted'] / TM['weighted']:.1f} 倍：役割ごとのモデルの選択（Haiku・Sonnet で足りる調査）を見直す")
+    return {"generated": datetime.datetime.now().isoformat(timespec="seconds"), "days": days, "files": len(fs), "cache_reused": hit,
+            "elapsed_s": round(time.time() - t_start, 1), "rotate_tokens": ROT, "main": TM, "sub": TS,
+            "sub_share_weighted": round(TS["weighted"] / (TS["weighted"] + TM["weighted"]), 3) if (TS["weighted"] + TM["weighted"]) else None,
+            "models": {k: {"主管": v[0], "内部": v[1]} for k, v in models.items()}, "agents_by_role": dict(agents), "agent_model_param": dict(role_model),
+            "max_parallel_subagents": mp, "days_counted": sorted(days_set), "flags": flags,
+            "top_main": [{"session": os.path.basename(x["path"])[:-6], "cwd": x["cwd"], "turns": x["turns"], "weighted": round(weighted(x)), "ctx_max": x["ctx_max"], "tools": dict(Counter(x["tools"]).most_common(6)),
+                          "over_rot": x["over_rot"], "compacts": x["compacts"], "cache_hit": round(x["cache_read"] / max(1, x["input"] + x["cache_read"] + x["cache_write"]), 3),
+                          "cache_breaks": x["cache_breaks"], "reread": x["reread"], "busy_h": round(x["busy_s"] / 3600, 2), "ctx_series": x["ctx_series"]} for x in top]}
+
+
+def to_md(r):
+    f = lambda n: f"{n:,}" if isinstance(n, int) else str(n)
+    L = [f"# 性能監査（対象の日 {'，'.join(r['days_counted'])}，{r['generated']}，記録 {r['files']} 本，使い回し {r['cache_reused']}，{r['elapsed_s']} s）", "",
+         "## 1. 主管と内部エージェント", "| | 会話 | 応答 | 入力 | キャッシュ読み | キャッシュ書き | 出力 | 重み付き | キャッシュの効き | 実働 h | 待ち h |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for k, n in (("main", "主管"), ("sub", "内部")):
+        x = r[k]; L.append(f"| {n} | {x['sessions']} | {f(x['turns'])} | {f(x['input'])} | {f(x['cache_read'])} | {f(x['cache_write'])} | {f(x['output'])} | {f(x['weighted'])} | {x['cache_hit']} | {x['busy_h']} | {x['idle_h']} |")
+    L += ["", f"内部エージェントの重み付きの割合：{r['sub_share_weighted']}．同時実行の最大：{r['max_parallel_subagents']}．", "",
+          "## 2. 警告（自動の判定）"] + (["- " + x for x in r["flags"]] or ["- なし"]) + \
+         ["", "## 3. 重い主管の会話（重み付きの上位）", "| 会話 | 場所 | 応答 | 重み付き | 文脈の最大 | 目安超え | 要約 | キャッシュの効き | 作り直し | 再読 | 実働 h |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for x in r["top_main"]:
+        L.append(f"| {x['session'][:8]} | {os.path.basename(x['cwd'] or '')} | {x['turns']} | {f(x['weighted'])} | {f(x['ctx_max'])} | {x['over_rot']} | {x['compacts']} | {x['cache_hit']} | {x['cache_breaks']} | {x['reread']} | {x['busy_h']} |")
+    L += ["", "## 4. モデル（応答の数）", "| モデル | 主管 | 内部 |", "|---|---|---|"] + [f"| {k} | {v['主管']} | {v['内部']} |" for k, v in r["models"].items()]
+    L += ["", f"内部エージェントの役割：{r['agents_by_role']}．起動時に指定したモデル：{r['agent_model_param']}．",
+          "", "注：重み付き＝入力 1，キャッシュ書き 1.25，キャッシュ読み 0.1，出力 5 の価格比による換算（使用枠の消費の目安）．検証済みの成果あたりの効率は aros.py report の完了票と合わせて見る．"]
+    return "\n".join(L) + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser(); ap.add_argument("--days", type=float, default=1); ap.add_argument("--root", default=os.environ.get("AROS_TRANSCRIPTS") or os.path.expanduser("~/.claude/projects"))
+    ap.add_argument("--out"); ap.add_argument("--theme"); ap.add_argument("--json", action="store_true"); ap.add_argument("--cache")
+    a = ap.parse_args()
+    r = audit(a.root, a.days, a.cache, a.theme)
+    if a.out:
+        os.makedirs(a.out, exist_ok=True); stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
+        json.dump(r, open(os.path.join(a.out, f"perf_{stamp}.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        open(os.path.join(a.out, "perf_latest.md"), "w", encoding="utf-8").write(to_md(r))
+        json.dump(r, open(os.path.join(a.out, "perf_latest.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    sys.stdout.write(json.dumps(r, ensure_ascii=False) if a.json else to_md(r))
+
+
+if __name__ == "__main__":
+    main()

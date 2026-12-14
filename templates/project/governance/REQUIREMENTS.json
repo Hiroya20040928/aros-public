@@ -1,0 +1,4 @@
+{"requirements": [
+ {"id": "G0", "text": "最上位の目的（CHARTER.md）", "parent": null, "acceptance": "CHARTER の成功条件を全て満たす"},
+ {"id": "M0", "text": "管理の作業（引継ぎ・教訓・査読への対応）", "parent": null, "acceptance": "check が問題なし"}
+]}

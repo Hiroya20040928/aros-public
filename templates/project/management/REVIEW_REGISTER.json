@@ -1,0 +1,1 @@
+{"reviews": [], "_schema": "id, date, reviewer, finding, severity, decision(採用/部分採用/不採用), reason, regression_test"}
