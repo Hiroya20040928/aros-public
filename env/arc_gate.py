@@ -58,29 +58,9 @@ def prune():
     open(stamp, "w").close()
 
 
-def ctx_hint(raw):  # 文脈の見張り（ctx_guard）を同じプロセスで 15 回に 1 回だけ行う．数えるだけの回は部品を読み込まない（門の速さを保つ）
-    try:
-        i = raw.find(b'"session_id"')
-        if i < 0 or raw.find(b'"transcript_path":""') >= 0: return
-        j = raw.find(b'"', raw.find(b':', i) + 1) + 1; sid = "".join(ch for ch in raw[j:raw.find(b'"', j)].decode("ascii", "replace")[:80] if ch.isalnum() or ch == "-")
-        sp = os.path.join(HOME, ".aros", "ctx_guard", sid + ".n")
-        try:
-            with open(sp, "r+") as f: n = int(f.read() or 0) + 1; f.seek(0); f.write(str(n)); f.truncate()
-        except Exception:  # 無い・壊れた回数の記録は作り直す（黙って止まらない．監査 0.4.0-4）
-            os.makedirs(os.path.dirname(sp), exist_ok=True); open(sp, "w").write("1"); n = 1
-        if n % 15 != 1: return
-        import json
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import ctx_guard as G
-        msg = G.advice(json.loads(raw))
-        if msg: G.emit("PostToolUse", msg)
-    except Exception:
-        pass
-
-
 def main():
     raw = sys.stdin.buffer.read()
     if len(raw) <= THRESHOLD:  # 入力全体が閾値以下なら出力も閾値以下．json を読み込まずに終える（速さのため）
-        ctx_hint(raw)
         return
     import json, subprocess
     try:

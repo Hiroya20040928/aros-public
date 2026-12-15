@@ -64,12 +64,33 @@ def thresholds(total):
     return float(os.environ.get("MEMGUARD_WARN_GB") or 2 * block), block
 
 
+def running_agents(window=120):
+    """今動いている内部エージェントの数：全ての会話の subagents/ の記録のうち window 秒以内に書かれたもの（全テーマ共通．査読 I09）"""
+    import glob, time
+    root = os.environ.get("AROS_TRANSCRIPTS") or os.path.join(os.path.expanduser("~"), ".claude", "projects"); lim = time.time() - window
+    n = 0
+    for f in glob.glob(os.path.join(root, "*", "*", "subagents", "*.jsonl")):
+        try:
+            if os.path.getmtime(f) >= lim: n += 1
+        except OSError: pass
+    return n
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8"); sys.stderr.reconfigure(encoding="utf-8")  # Claude Code は UTF-8 で読む
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     sys.stdin.read()
+    if mode == "agent":
+        try: cfg = json.load(open(os.environ.get("AROS_CONFIG") or os.path.join(os.path.expanduser("~"), ".aros", "config.json"), encoding="utf-8"))
+        except Exception: cfg = {}
+        cap = int(os.environ.get("AROS_MAX_AGENTS") or cfg.get("max_agents") or 4); n = running_agents()
+        if n >= cap:
+            print(f"資源の上限：全テーマで動いている内部エージェントが {n}（上限 {cap}．~/.aros/config.json の max_agents）．終わるのを待つか，この会話で直列に処理する．", file=sys.stderr)
+            sys.exit(2)
     r = commit_free_gb()
-    if not r: return
+    if not r:
+        if mode == "start": print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "[AROS 警告] メモリの余裕を測れない（メモリの見張りが働いていない）．内部エージェントの多重の起動を控える．"}}, ensure_ascii=False))
+        return
     free, total = r; WARN_GB, BLOCK_GB = thresholds(total)
     if mode == "agent" and free < BLOCK_GB:
         print(f"メモリの見張り：コミットの余裕 {free:.1f} GB（上限 {total:.0f} GB）が {BLOCK_GB:.0f} GB 未満のため，内部エージェントの起動を止めた．"

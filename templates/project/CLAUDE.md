@@ -1,5 +1,6 @@
 # このフォルダは AROS のテーマ（題と目的は governance/CHARTER.md）
 @management/NOW.md
+@governance/USER_DIRECTIVES.md
 
 ## 進め方
 - 次の作業票に確認を挟まず着手する．作業票の操作：`python -X utf8 .aros/aros.py add <要求ID> <P0-P4> <題> <完了判定のコマンド> [依存]`，`next`，`start <票>`，`done <票>`，`fail <票> <理由>`，`status`，`report`．
@@ -10,10 +11,10 @@
 
 ## スレッドと内部エージェント
 - このスレッド（ユーザー向け）は指示の受付・判断・報告を担う．調査・実装・検証は内部エージェント（.claude/agents/ の researcher・implementer・verifier）に作業票 1 枚ずつ委任し，要点だけを受け取る．結果を使う前に verifier に検証させる．
-- 内部エージェントを同時に 2 つ以上動かすときは，全テーマ共通の上限を取る：`python -X utf8 .aros/aros.py lease agents 3`（札が返る）→ 終わったら `release agents <札>`．拒否されたら待つか直列にする．
+- 内部エージェントの同時の数は，全テーマ共通の上限（~/.aros/config.json の max_agents）を hook が起動の時点で強制する．拒否されたら待つか直列にする．
 - ユーザーの新しい指示は，このテーマ限りなら `.aros/aros.py directive "<原文>"` で記録してから作業する．
 - ユーザーが「止めて」と言ったら `.aros/aros.py pause "<理由>"`，「再開」で `resume`．停止中は作業票に着手しない．
-- NOW.md が「セッションの交代を推奨」を出したら，区切りで handoff を書き，新しいスレッドでこのフォルダを開くようユーザーに一行で伝える．
+- 文脈が目安を超えたら，区切りで handoff を書き `.aros/aros.py rotate` で自分で交代する（新しい会話が `takeover` で受領した後は，この会話の道具は門が拒否する）．
 - 過去の資産：`.aros/aros.py migrate <元のフォルダ>` で目録を作り（元は変えない），knowledge/SOURCES.md から参照する．
 
 ## 記録の置き場所

@@ -12,8 +12,21 @@ import argparse, datetime, glob, json, os, sys, time
 from collections import Counter, defaultdict
 
 W = {"input": 1.0, "cache_write": 1.25, "cache_read": 0.1, "output": 5.0}
-ROT = int(os.environ.get("AROS_PERF_ROTATE_TOKENS", "120000"))
-VER = 4
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ctx_guard import limits  # 交代の目安は全部品で 1 か所（査読 C03）
+ROT = int(os.environ.get("AROS_PERF_ROTATE_TOKENS") or limits()[0])
+VER = 5  # 5：時刻の区切りを 1 時間に，同じ応答は最後の値，ID の欠けは requestId・uuid（査読 M01・M04・M05）
+
+
+def is_prompt(o):  # ユーザーの発言の定義（aros.py の usage_of と同じ．査読 M11）
+    if o.get("type") != "user" or o.get("isSidechain") or o.get("isMeta") or o.get("isCompactSummary"): return False
+    m = (o.get("message") or {}).get("content")
+    return isinstance(m, str) or (isinstance(m, list) and any(isinstance(x, dict) and x.get("type") == "text" for x in m) and not any(isinstance(x, dict) and x.get("type") == "tool_result" for x in m))
+
+
+def rid(o, raw):  # 応答の ID（欠けたら requestId・uuid・行の指紋．査読 M05）
+    m = o.get("message") or {}
+    return m.get("id") or o.get("requestId") or o.get("uuid") or str(hash(raw))
 
 
 def ts(t):
@@ -24,14 +37,14 @@ def ts(t):
 KEYS = ("turns", "input", "cache_read", "cache_write", "output", "over_rot", "compacts", "cache_breaks", "reads", "reread", "user_prompts", "busy_s", "idle_s")
 
 
-def _day(t): return datetime.datetime.fromtimestamp(t).strftime("%Y-%m-%d") if t else "不明"
+def _day(t): return str(int(t // 3600)) if t else "不明"  # 区切りは 1 時間（UTC の時刻の時）．名前は互換のため _day のまま
 
 
 def summarize(path, st=None):
     """前回の続き（st["offset"]）から読み，日ごとの集計（st["days"]）に足す．記録は追記だけなので増えた分だけ読めばよい"""
-    st = st or {"path": path.replace("\\", "/"), "sub": "/subagents/" in path.replace("\\", "/"), "offset": 0, "seen": [], "files": {},
+    st = st or {"path": path.replace("\\", "/"), "sub": "/subagents/" in path.replace("\\", "/"), "offset": 0, "seen": {}, "files": {},
                 "last_t": None, "turn_no": 0, "cwd": None, "days": {}, "t0": None, "t1": None}
-    seen, files = set(st["seen"]), Counter(st["files"])
+    seen, files = dict(st["seen"]), Counter(st["files"])
     with open(path, "rb") as f:
         f.seek(st["offset"])
         for raw in f:
@@ -46,7 +59,7 @@ def summarize(path, st=None):
             D = st["days"].setdefault(_day(t or st["last_t"]), {k: 0 for k in KEYS} | {"ctx_max": 0, "models": {}, "agents": {}, "agent_models": {}, "tools": {}, "break_gaps": [], "ctx_series": []})
             if o.get("isCompactSummary"): D["compacts"] += 1
             ty = o.get("type"); m = o.get("message") or {}
-            if ty == "user" and not o.get("isMeta") and not o.get("isSidechain") and isinstance(m.get("content"), str): D["user_prompts"] += 1
+            if is_prompt(o): D["user_prompts"] += 1
             if ty != "assistant": continue
             for c in m.get("content") or []:
                 if isinstance(c, dict) and c.get("type") == "tool_use":
@@ -57,11 +70,21 @@ def summarize(path, st=None):
                     if n in ("Agent", "Task"):
                         a = inp.get("subagent_type") or "general-purpose"; D["agents"][a] = D["agents"].get(a, 0) + 1
                         mm = inp.get("model") or "既定"; D["agent_models"][mm] = D["agent_models"].get(mm, 0) + 1
-            u = m.get("usage"); mid = m.get("id")
-            if not u or mid in seen: continue
-            seen.add(mid); st["turn_no"] += 1; D["turns"] += 1; mo = m.get("model", "?"); D["models"][mo] = D["models"].get(mo, 0) + 1
+            u = m.get("usage"); mid = rid(o, raw)
+            if not u: continue
             i, cr, cw, out = (u.get("input_tokens") or 0), (u.get("cache_read_input_tokens") or 0), (u.get("cache_creation_input_tokens") or 0), (u.get("output_tokens") or 0)
+            if mid in seen:  # 同じ応答の行が重ねて出たら最後の値を採る（前の値を引いて足し直す．aros.py の usage_of と同じ．査読 M04）
+                hk, pv = seen[mid]; P = st["days"].get(hk)
+                if P:
+                    for k, v in zip(("input", "cache_read", "cache_write", "output"), pv): P[k] -= v
+                    P2 = P
+                else: P2 = D
+                for k, v in zip(("input", "cache_read", "cache_write", "output"), (i, cr, cw, out)): P2[k] += v
+                seen[mid] = [hk, [i, cr, cw, out]]; continue
+            seen[mid] = [_day(t or st["last_t"]), [i, cr, cw, out]]
+            st["turn_no"] += 1; D["turns"] += 1; mo = m.get("model", "?"); D["models"][mo] = D["models"].get(mo, 0) + 1
             D["input"] += i; D["cache_read"] += cr; D["cache_write"] += cw; D["output"] += out
+            if t: D["t0"] = t if not D.get("t0") else min(D["t0"], t); D["t1"] = t if not D.get("t1") else max(D.get("t1") or t, t)
             ctx = i + cr + cw; D["ctx_max"] = max(D["ctx_max"], ctx)
             if ctx > ROT: D["over_rot"] += 1
             if st["turn_no"] > 1 and cw > 50000:
@@ -71,8 +94,9 @@ def summarize(path, st=None):
                 if st["last_t"]:
                     g = t - st["last_t"]; D["busy_s" if g <= 300 else "idle_s"] += g
                 st["last_t"] = t
-            if st["turn_no"] % 10 == 1 and len(D["ctx_series"]) < 150: D["ctx_series"].append([round(t) if t else None, ctx])
-    st["seen"] = list(seen)[-20000:]; st["files"] = dict(files)
+            if st["turn_no"] % 3 == 1 and len(D["ctx_series"]) < 600: D["ctx_series"].append([round(t) if t else None, ctx])
+    if len(seen) > 20000: seen = dict(list(seen.items())[-20000:])
+    st["seen"] = seen; st["files"] = dict(files)
     return st
 
 
@@ -85,7 +109,8 @@ def window(st, days_set):
         for k in KEYS: s[k] += D[k]
         s["ctx_max"] = max(s["ctx_max"], D["ctx_max"]); s["break_gaps"] += D["break_gaps"]; s["ctx_series"] += D["ctx_series"]
         for k in ("models", "agents", "agent_models", "tools"): s[k].update(D[k])
-    s["t0"], s["t1"] = st["t0"], st["t1"]
+        if D.get("t0"): s["t0"] = D["t0"] if s["t0"] is None else min(s["t0"], D["t0"])  # 対象の時間の中の最初と最後（H05）
+        if D.get("t1"): s["t1"] = D["t1"] if s["t1"] is None else max(s["t1"], D["t1"])
     return s if s["turns"] or s["user_prompts"] else None
 
 
@@ -101,7 +126,7 @@ def max_parallel(subs):
 
 def audit(root, days, cache_path=None, theme=None):
     lim = time.time() - days * 86400
-    days_set = {_day(lim + i * 3600) for i in range(int(days * 24) + 1)} | {_day(time.time())}
+    days_set = {str(h) for h in range(int(lim // 3600) + 1, int(time.time() // 3600) + 1)}  # 直近 days×24 時間（1 時間の区切り．端の 1 時間未満は含めない．査読 M01）
     fs = [f for f in glob.glob(os.path.join(root, "*", "*.jsonl")) + glob.glob(os.path.join(root, "*", "*", "subagents", "*.jsonl")) if os.path.getmtime(f) >= lim]
     cache = {}
     if cache_path and os.path.exists(cache_path):
@@ -148,7 +173,7 @@ def audit(root, days, cache_path=None, theme=None):
             "elapsed_s": round(time.time() - t_start, 1), "rotate_tokens": ROT, "main": TM, "sub": TS,
             "sub_share_weighted": round(TS["weighted"] / (TS["weighted"] + TM["weighted"]), 3) if (TS["weighted"] + TM["weighted"]) else None,
             "models": {k: {"主管": v[0], "内部": v[1]} for k, v in models.items()}, "agents_by_role": dict(agents), "agent_model_param": dict(role_model),
-            "max_parallel_subagents": mp, "days_counted": sorted(days_set), "flags": flags,
+            "max_parallel_subagents": mp, "hours_counted": len(days_set), "window": [datetime.datetime.fromtimestamp(int(min(days_set, key=int)) * 3600).isoformat(timespec="minutes"), datetime.datetime.now().isoformat(timespec="minutes")] if days_set else None, "flags": flags,
             "top_main": [{"session": os.path.basename(x["path"])[:-6], "cwd": x["cwd"], "turns": x["turns"], "weighted": round(weighted(x)), "ctx_max": x["ctx_max"], "tools": dict(Counter(x["tools"]).most_common(6)),
                           "over_rot": x["over_rot"], "compacts": x["compacts"], "cache_hit": round(x["cache_read"] / max(1, x["input"] + x["cache_read"] + x["cache_write"]), 3),
                           "cache_breaks": x["cache_breaks"], "reread": x["reread"], "busy_h": round(x["busy_s"] / 3600, 2), "ctx_series": x["ctx_series"]} for x in top]}
@@ -156,7 +181,7 @@ def audit(root, days, cache_path=None, theme=None):
 
 def to_md(r):
     f = lambda n: f"{n:,}" if isinstance(n, int) else str(n)
-    L = [f"# 性能監査（対象の日 {'，'.join(r['days_counted'])}，{r['generated']}，記録 {r['files']} 本，使い回し {r['cache_reused']}，{r['elapsed_s']} s）", "",
+    L = [f"# 性能監査（対象 {r['window'][0] if r.get('window') else '?'}〜{r['window'][1] if r.get('window') else '?'}，{r['generated']}，記録 {r['files']} 本，使い回し {r['cache_reused']}，{r['elapsed_s']} s）", "",
          "## 1. 主管と内部エージェント", "| | 会話 | 応答 | 入力 | キャッシュ読み | キャッシュ書き | 出力 | 重み付き | キャッシュの効き | 実働 h | 待ち h |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     for k, n in (("main", "主管"), ("sub", "内部")):
         x = r[k]; L.append(f"| {n} | {x['sessions']} | {f(x['turns'])} | {f(x['input'])} | {f(x['cache_read'])} | {f(x['cache_write'])} | {f(x['output'])} | {f(x['weighted'])} | {x['cache_hit']} | {x['busy_h']} | {x['idle_h']} |")

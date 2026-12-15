@@ -9,7 +9,7 @@ import argparse, os, shutil, subprocess, sys, tempfile, time, zipfile
 PROMPT = """あなたは経緯を知らない独立の査読者である．作業フォルダの全てのファイルを，省略せず1文字ずつ全て読んでから査読せよ．
 観点：{focus}
 必ず次を確かめる：目的と要求に対する達成度，設計の破綻条件・反例，コードの不具合（境界・例外・競合・文字コード・OS 差），試験が主張を本当に確かめているか，文書とコードの不一致，安全性（秘密の漏洩・破壊的操作），再現性．
-出力は日本語．先頭行を必ず `REVIEW-RESULT` とし，次に「読んだファイルの一覧（全件）」，続いて指摘を重大度（致命・重大・中・軽微）の順に，各件「ファイル:行」「事実」「なぜ問題か」「直し方」で書く．推測は推測と明記する．最後に総評を3行以内．"""
+出力は日本語．先頭行を必ず `REVIEW-RESULT` とし，次に「読んだファイルの一覧（全件）」，続いて指摘を重大度（致命・重大・中・軽微）の順に，各件「ファイル:行」「事実」「なぜ問題か」「直し方」で書く．推測は推測と明記する．最後に総評を3行以内，最終行を `REVIEW-END` とする．"""
 
 
 def main():
@@ -28,16 +28,18 @@ def main():
                 if os.path.isabs(m) or ".." in m.replace("\\", "/").split("/"): print("ZIP に不正なパス：", m); return 4
             z.extractall(os.path.join(work, "src"))
     out = os.path.abspath(a.out); os.makedirs(os.path.dirname(out), exist_ok=True)
-    if os.path.exists(out): os.remove(out)  # 前回の結果を今回の成功と取り違えない
+    if os.path.exists(out): os.replace(out, out + ".prev")  # 前回の結果は残し，今回の成功と取り違えない（査読 X13）
     cmd = [exe, "exec", "-s", "read-only", "--skip-git-repo-check", "--ephemeral", "-C", os.path.join(work, "src"), "-o", out]
     if a.model: cmd += ["-m", a.model]
     t = time.time()
-    r = subprocess.run(cmd + ["-"], input=PROMPT.format(focus=a.focus), capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try: r = subprocess.run(cmd + ["-"], input=PROMPT.format(focus=a.focus), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=float(os.environ.get("AROS_REVIEW_TIMEOUT", "3600")))
+    except subprocess.TimeoutExpired:  # 時間の上限（査読 X11）
+        shutil.rmtree(work, ignore_errors=True); print("Codex 査読：時間切れ（AROS_REVIEW_TIMEOUT 秒）"); return 6
     shutil.rmtree(work, ignore_errors=True)
     body = open(out, encoding="utf-8").read() if os.path.exists(out) else ""
     print(f"Codex 査読：終了コード {r.returncode}，{time.time() - t:.0f} s，{len(body)} 字 → {out}")
     if r.returncode != 0: print((r.stderr or "")[-800:]); return 4
-    return 0 if body.lstrip().startswith("REVIEW-RESULT") else 5
+    return 0 if body.lstrip().startswith("REVIEW-RESULT") and "REVIEW-END" in body[-400:] else 5  # 先頭と末尾の印で途中切れを検出（査読 X12）
 
 
 if __name__ == "__main__":
