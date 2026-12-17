@@ -9,7 +9,16 @@ import argparse, os, shutil, subprocess, sys, tempfile, time, zipfile
 PROMPT = """あなたは経緯を知らない独立の査読者である．作業フォルダの全てのファイルを，省略せず1文字ずつ全て読んでから査読せよ．
 観点：{focus}
 必ず次を確かめる：目的と要求に対する達成度，設計の破綻条件・反例，コードの不具合（境界・例外・競合・文字コード・OS 差），試験が主張を本当に確かめているか，文書とコードの不一致，安全性（秘密の漏洩・破壊的操作），再現性．
-出力は日本語．先頭行を必ず `REVIEW-RESULT` とし，次に「読んだファイルの一覧（全件）」，続いて指摘を重大度（致命・重大・中・軽微）の順に，各件「ファイル:行」「事実」「なぜ問題か」「直し方」で書く．推測は推測と明記する．最後に総評を3行以内，最終行を `REVIEW-END` とする．"""
+出力は日本語．先頭行を必ず `REVIEW-RESULT` とし，次に「読んだファイルの一覧（全件）」，続いて指摘を重大度（致命・重大・中・軽微）の順に，各件「ファイル:行」「事実」「なぜ問題か」「直し方」で書く．推測は推測と明記する．機能の不足を指摘するときは，それで実際に壊れる筋書き（入力と誤った出力）を必ず添える．最後に総評を3行以内，最終行を `REVIEW-END` とする．{drop}"""
+
+
+def drop_note():
+    """過去の採用率が 0 の型（env/review_types.py の集計）を出さないよう依頼に足す（票 11）．"""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from review_types import latest_drop
+        d = latest_drop()
+    except ImportError: d = []  # 公開版に集計の道具が無い時だけ空（他の例外は隠さない．監査 V21-5）
+    return ("\n次の型の指摘は過去に採用が 0 件なので出さない：" + "，".join(d) + "．") if d else ""
 
 
 def main():
@@ -32,7 +41,7 @@ def main():
     cmd = [exe, "exec", "-s", "read-only", "--skip-git-repo-check", "--ephemeral", "-C", os.path.join(work, "src"), "-o", out]
     if a.model: cmd += ["-m", a.model]
     t = time.time()
-    try: r = subprocess.run(cmd + ["-"], input=PROMPT.format(focus=a.focus), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=float(os.environ.get("AROS_REVIEW_TIMEOUT", "3600")))
+    try: r = subprocess.run(cmd + ["-"], input=PROMPT.format(focus=a.focus, drop=drop_note()), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=float(os.environ.get("AROS_REVIEW_TIMEOUT", "3600")))
     except subprocess.TimeoutExpired:  # 時間の上限（査読 X11）
         shutil.rmtree(work, ignore_errors=True); print("Codex 査読：時間切れ（AROS_REVIEW_TIMEOUT 秒）"); return 6
     shutil.rmtree(work, ignore_errors=True)

@@ -118,6 +118,38 @@ t("メモリの余裕を測れる（Windows・Linux）か，測れない OS で�
 os.environ["AROS_NO_OPEN"] = "1"
 r = run("dashboard"); dp = os.path.join(base, "shared", "dashboard.html")
 t("ダッシュボードに全テーマが載る（構想の原文の進捗確認）", r.returncode == 0 and os.path.isfile(dp) and pa["theme_id"] in open(dp, encoding="utf-8").read() and pb["theme_id"] in open(dp, encoding="utf-8").read(), r.stderr)
+# 票 10：作成資料の一覧（文書は全件・図や数値は置き場所ごとの件数とフォルダへのリンク・deliverables の置き場所も載る）
+os.makedirs(os.path.join(TB, "reports", "fig"), exist_ok=True); os.makedirs(os.path.join(TB, "07_記録 復元"), exist_ok=True)
+for i in range(45): open(os.path.join(TB, "reports", f"報告{i:02d}.md"), "w", encoding="utf-8").write("x")
+for i in range(5): open(os.path.join(TB, "reports", "fig", f"g{i}.png"), "wb").write(b"x")
+open(os.path.join(TB, "07_記録 復元", "設計書.docx"), "wb").write(b"x")
+_pjp = M.pj_path(TB) if hasattr(M, "pj_path") else os.path.join(TB, ".aros", "project.json")
+_pj = json.load(open(_pjp, encoding="utf-8")); _pj["deliverables"] = ["07_記録 復元"]; json.dump(_pj, open(_pjp, "w", encoding="utf-8"), ensure_ascii=False)
+r = run("dashboard"); _h = open(dp, encoding="utf-8").read()
+_docs, _aux = M.theme_docs(TB, _pj)
+t("資料一覧：文書は 40 件で切らず全件（45 md + deliverables の docx）", len(_docs) == 46 and "報告00.md" in _h and "%E8%A8%AD%E8%A8%88%E6%9B%B8.docx" in _h, (len(_docs), r.stderr))
+t("資料一覧：png は 1 行の置き場所（件数 5・フォルダへのリンク）にまとめ，個別には載せない", [(a[0], a[2]) for a in _aux] == [(os.path.join("reports", "fig"), 5)] and "g0.png" not in _h and "<td>5</td>" in _h, _aux)
+# 12/16：利用制限で止まった会話の検出（各作業フォルダの最新の会話だけ．解除の時刻は記録の resetsAt．後に発言があれば対象外）
+_TR = os.path.join(base, "tr"); os.makedirs(os.path.join(_TR, "e------x"), exist_ok=True); os.environ["AROS_TRANSCRIPTS"] = _TR
+_W1, _W2 = os.path.join(base, "磁気"), os.path.join(base, "灯火"); os.makedirs(_W1, exist_ok=True); os.makedirs(_W2, exist_ok=True)
+_lim = '{"type":"assistant","message":{"content":[{"type":"text","text":"You\'ve hit your 5-hour limit"}]},"apiError":"usage_limit_reached","apiErrorParams":{"rate_limit_info":{"resetsAt":1797346800,"rateLimitType":"five_hour"}}}\n'
+def _mk(sid, cwd, tail, age):
+    q = os.path.join(_TR, "e------x", sid + ".jsonl"); open(q, "w", encoding="utf-8").write(json.dumps({"type": "user", "cwd": cwd, "message": {"content": "x"}}, ensure_ascii=False) + "\n" + tail); os.utime(q, (_tm.time() - age,) * 2) if False else None
+    import time as __t; os.utime(q, (__t.time() - age, __t.time() - age)); return q
+_mk("11111111-1111-1111-1111-111111111111", _W1, _lim, 100)          # 磁気の最新：止まっている → 対象
+_mk("22222222-2222-2222-2222-222222222222", _W1, _lim, 900)          # 磁気の古い会話 → 対象外（同じ置き場所の名前でもフォルダで分ける）
+_mk("33333333-3333-3333-3333-333333333333", _W2, _lim + '{"type":"user","message":{"content":"続き"}}\n', 50)  # 灯火：制限の後に発言 → 対象外
+_lt = M.limit_targets()
+t("利用制限：各フォルダの最新で，最後の発言が制限の拒否の会話だけを，解除の時刻つきで拾う", [(x["sid"][:8], x["reset"], x["kind"]) for x in _lt] == [("11111111", 1797346800, "five_hour")], _lt)
+# 監査 V19-M5：週の制限は 12 時間より古い記録も拾う（解除が未来か直近のものだけ．とうに解除された放置の会話は再開しない）
+import time as __t2
+_W3, _W4 = os.path.join(base, "週A"), os.path.join(base, "週B"); os.makedirs(_W3, exist_ok=True); os.makedirs(_W4, exist_ok=True)
+_wk = lambda r: _lim.replace("1797346800", str(int(r))).replace("five_hour", "seven_day")
+_mk("44444444-4444-4444-4444-444444444444", _W3, _wk(__t2.time() + 86400), 3 * 86400)   # 3 日前に週の制限，解除は明日 → 対象
+_mk("55555555-5555-5555-5555-555555555555", _W4, _wk(__t2.time() - 2 * 86400), 3 * 86400)  # 解除は 2 日前 → 対象外
+_lt2 = {x["sid"][:8]: x["kind"] for x in M.limit_targets()}
+t("利用制限：週の制限は 12 時間より古い記録も拾い，とうに解除された古い会話は拾わない（監査 V19-M5）", _lt2.get("44444444") == "seven_day" and "55555555" not in _lt2, _lt2)
+del os.environ["AROS_TRANSCRIPTS"]
 TC = os.path.join(base, "研究C"); run("init", TC, "--title", "研究C")
 t("引継ぎが古い・無いと交代を拒否", run("-p", TC, "rotate").returncode == 2)
 run("-p", TB, "handoff", "済み", "未解決", "次の一手")
@@ -139,7 +171,18 @@ os.utime(_np, (_xt + 60, _xt + 60)); _r1 = subprocess.run([PYX, "-X", "utf8", A,
 os.utime(_np, (_xt - 1, _xt - 1)); _r2 = subprocess.run([PYX, "-X", "utf8", A, "takeover", _ex], env=dict(os.environ, AROS_SESSION="late-sess"), capture_output=True, text=True, encoding="utf-8", errors="replace")
 _rr = json.load(open(os.path.join(RD, _ex + ".json"), encoding="utf-8"))
 t("失効した交代票：交代元が失効の後に動いていれば受領を拒み，止まったままなら遅れた受領を認める（12/15 R177455be）", _r1.returncode == 2 and _r2.returncode == 0 and _rr["status"] == "accepted" and _rr.get("late") is True, (_r1.stderr, _r2.stderr))
-pr = rot_start({"AROS_SESSION": "old-sess", "AROS_ROTATE_WAIT": "30"}); tag = pending_tag()
+_now = _tm.time(); json.dump({"tag": "Ridle0001", "from": "idle-sess", "status": "expired", "t": _now - 3000, "expired_t": _now - 2900}, open(os.path.join(RD, "Ridle0001.json"), "w", encoding="utf-8"))
+_ip = os.path.join(_gn, "idle-sess.n"); open(_ip, "w").write("1"); os.utime(_ip, (_now - 1200, _now - 1200))
+_r3 = subprocess.run([PYX, "-X", "utf8", A, "takeover", "Ridle0001"], env=dict(os.environ, AROS_SESSION="idle-new"), capture_output=True, text=True, encoding="utf-8", errors="replace")
+json.dump({"tag": "Ridle0002", "from": "busy-sess", "status": "expired", "t": _now - 3000, "expired_t": _now - 2900}, open(os.path.join(RD, "Ridle0002.json"), "w", encoding="utf-8"))
+_bp = os.path.join(_gn, "busy-sess.n"); open(_bp, "w").write("1"); os.utime(_bp, (_now - 60, _now - 60))
+_r4 = subprocess.run([PYX, "-X", "utf8", A, "takeover", "Ridle0002"], env=dict(os.environ, AROS_SESSION="busy-new"), capture_output=True, text=True, encoding="utf-8", errors="replace")
+t("失効した交代票：交代元が失効の後に動いても，10 分以上止まっていれば受領し，動いていれば拒む（12/15 R0187ef45：交代元が別の交代を試して止まり，手で送った指示文の受領が拒まれた）", _r3.returncode == 0 and _r4.returncode == 2, (_r3.stderr, _r4.stderr))
+json.dump({"tag": "Ridle0003", "from": "idle-sess", "status": "expired", "t": _now - 3100, "expired_t": _now - 3000}, open(os.path.join(RD, "Ridle0003.json"), "w", encoding="utf-8"))
+_r5 = subprocess.run([PYX, "-X", "utf8", A, "takeover", "Ridle0003"], env=dict(os.environ, AROS_SESSION="idle-new2"), capture_output=True, text=True, encoding="utf-8", errors="replace")
+t("失効した交代票：交代元が別の票で既に交代していれば受領を拒む（二重の交代先を作らない．監査 V10-S1）", _r5.returncode == 2 and "既に交代" in _r5.stderr, _r5.stderr)
+for _f in ("Ridle0001.json", "Ridle0002.json", "Ridle0003.json"): os.remove(os.path.join(RD, _f))
+pr = rot_start({"AROS_SESSION": "old-sess2", "AROS_ROTATE_WAIT": "30"}); tag = pending_tag()
 sys.path.insert(0, os.path.join(os.path.dirname(A), "env")); import ctx_guard as G
 import io, contextlib
 def gate(ev, sid, tool, inp, tp=""):
@@ -153,14 +196,26 @@ gate("PreToolUse", "long-sess", "Bash", {"command": "echo " + "x" * 3000 + " && 
 t("門の命令の記録：2000 字を超える複合命令でも末尾の aros.py の呼び出しを残す（12/15 受領で会話を特定できなかった）", json.load(open(os.path.join(base, "state", "calls", "long-sess.json"), encoding="utf-8"))["cmd"].endswith("takeover Rzz"))
 NT = os.path.join(base, "new.jsonl"); open(NT, "w", encoding="utf-8").write(json.dumps({"type": "user", "message": {"content": f"続き（交代票 {tag}）"}}, ensure_ascii=False) + "\n")
 t("門：交代先は受領まで読み取りと takeover 以外を拒否（査読 A05）", '"deny"' in gate("PreToolUse", "new-sess", "Edit", {"file_path": "x"}, NT) and gate("PreToolUse", "new-sess", "Read", {"file_path": "x"}, NT) == "" and gate("PreToolUse", "new-sess", "Bash", {"command": f"python aros.py takeover {tag}"}, NT) == "")
-r = subprocess.run([PYX, "-X", "utf8", A, "takeover", tag], env=dict(os.environ, AROS_SESSION="old-sess"), capture_output=True, text=True, encoding="utf-8", errors="replace")
+r = subprocess.run([PYX, "-X", "utf8", A, "takeover", tag], env=dict(os.environ, AROS_SESSION="old-sess2"), capture_output=True, text=True, encoding="utf-8", errors="replace")
 t("交代元は自分の交代票を受領できない", r.returncode == 2, r.stderr)
 r = subprocess.run([PYX, "-X", "utf8", A, "takeover", tag], env=dict(os.environ, AROS_SESSION="new-sess"), capture_output=True, text=True, encoding="utf-8", errors="replace")
 o, e = pr.communicate(timeout=60)
 t("交代先の takeover で交代が成立し，記録が残る（査読 A03）", r.returncode == 0 and pr.returncode == 0 and "成立" in o and any("成立" in str(x) for x in json.load(open(os.path.join(TB, ".aros", "project.json"), encoding="utf-8")).get("rotations", [])), (r.stderr, e))
-t("門：受領の後は交代元の道具を拒否し，印の削除と状況の参照だけ通す（査読 A04・A05）", '"deny"' in gate("PreToolUse", "old-sess", "Bash", {"command": "ls"}) and '"deny"' in gate("PreToolUse", "old-sess", "Edit", {"file_path": "a"}) and gate("PreToolUse", "old-sess", "Bash", {"command": "rm E:/x/keep-running"}) == "" and '"deny"' in gate("PreToolUse", "old-sess", "Bash", {"command": "rm E:/x/keep-running; rm -rf /"}) and gate("PreToolUse", "new-sess", "Edit", {"file_path": "a"}) == "")  # 擬似パス（公開の走査の対象外）
+t("門：受領の後は交代元の道具を拒否し，印の削除と状況の参照だけ通す（査読 A04・A05）", '"deny"' in gate("PreToolUse", "old-sess2", "Bash", {"command": "ls"}) and '"deny"' in gate("PreToolUse", "old-sess2", "Edit", {"file_path": "a"}) and gate("PreToolUse", "old-sess2", "Bash", {"command": "rm E:/x/keep-running"}) == "" and '"deny"' in gate("PreToolUse", "old-sess2", "Bash", {"command": "rm E:/x/keep-running; rm -rf /"}) and gate("PreToolUse", "new-sess", "Edit", {"file_path": "a"}) == "")  # 擬似パス（公開の走査の対象外）
 os.makedirs(os.path.join(base, "state", "ctx_guard"), exist_ok=True); open(os.path.join(base, "state", "ctx_guard", "big.ctx"), "w").write("170000"); open(os.path.join(base, "state", "ctx_guard", "big.n"), "w").write("1")
 t("門：文脈が上限を超えたら交代に要る道具以外を拒否（査読 C01・C02）", '"deny"' in gate("PreToolUse", "big", "Edit", {"file_path": "src.py"}) and '"deny"' not in gate("PreToolUse", "big", "Bash", {"command": 'python -X utf8 ".aros/aros.py" handoff a b c'}) and '"deny"' not in gate("PreToolUse", "big", "Write", {"file_path": "x/HANDOFF_note.md"}))
+open(os.path.join(base, "state", "ctx_guard", "brk.ctx"), "w").write("170000"); open(os.path.join(base, "state", "ctx_guard", "brk.n"), "w").write("1")
+json.dump({"tag": "Rbrk0001", "from": "brk", "status": "expired", "t": _tm.time() - 300, "expired_t": _tm.time() - 200}, open(os.path.join(RD, "Rbrk0001.json"), "w", encoding="utf-8"))
+_b1 = gate("PreToolUse", "brk", "Edit", {"file_path": "src.py"})
+json.dump({"tag": "Rbrk0002", "from": "brk", "status": "expired", "t": _tm.time() - 100, "expired_t": _tm.time() - 50}, open(os.path.join(RD, "Rbrk0002.json"), "w", encoding="utf-8"))
+_b2 = gate("PreToolUse", "brk", "Edit", {"file_path": "src.py"})
+open(os.path.join(base, "state", "ctx_guard", "brk.ctx"), "w").write("190000"); _b4 = gate("PreToolUse", "brk", "Edit", {"file_path": "src.py"})
+open(os.path.join(base, "state", "ctx_guard", "brk.ctx"), "w").write("170000")
+t("門：交代の不成立による解除は上限の 1.15 倍まで（監査 V10-M2）", '"deny"' in _b4, _b4)
+json.dump({"tag": "Rbrk0003", "from": "brk", "status": "accepted", "t": _tm.time() - 10, "accepted_t": _tm.time() - 5, "to": "brk-new"}, open(os.path.join(RD, "Rbrk0003.json"), "w", encoding="utf-8"))
+_b3 = gate("PreToolUse", "brk", "Grep", {"pattern": "x"})
+t("門：上限を超えても交代が 2 回続けて不成立なら拒否を警告に落とし（1 回では拒否），受領の後は交代元を拒否（12/15 交代 5 回不成立で調査も修正もできず停止）", '"deny"' in _b1 and '"deny"' not in _b2 and "不成立" in _b2 and '"deny"' in _b3, (_b1, _b2, _b3))
+for _f in ("Rbrk0001.json", "Rbrk0002.json", "Rbrk0003.json"): os.remove(os.path.join(RD, _f))
 open(os.path.join(base, "state", "ctx_guard", "big2.ctx"), "w").write("170000"); open(os.path.join(base, "state", "ctx_guard", "big2.n"), "w").write("1")
 os.makedirs(os.path.join(base, "cfg"), exist_ok=True); json.dump({"ctx_enforce": "warn"}, open(os.environ["AROS_CONFIG"], "w"))
 _w = gate("PreToolUse", "big2", "Edit", {"file_path": "src.py"}); t("門：ctx_enforce=warn では拒否せず交代の警告だけ（段階適用）", '"deny"' not in _w and "AROS 交代" in _w, _w)
@@ -207,7 +262,7 @@ os.remove(os.path.join(TC, "knowledge", "DEAD_ENDS.md"))
 _sh.copytree(os.path.join(os.path.dirname(A), "templates"), os.path.join(H, "templates"), dirs_exist_ok=True)
 r = run("-p", TC, "doctor"); r2 = run("-p", TC, "doctor", "--fix")
 t("自己修復：欠けた雛形を検出し，--fix で補う（R15）", "DEAD_ENDS" in r.stdout and os.path.isfile(os.path.join(TC, "knowledge", "DEAD_ENDS.md")) and "問題なし" in run("-p", TC, "doctor").stdout, r.stdout + r2.stdout)
-t("hook の登録：門は全ての道具の前後，メモリの見張りは起動と開始（査読 C02・X01）", sorted((e, m, x.get("matcher")) for e, m, x in M.hook_entries("H")) == [("PreToolUse", "ctx_guard.py", ""), ("PreToolUse", "mem_guard.py", "^(Agent|Task)$"), ("SessionStart", "mem_guard.py", None)])
+t("hook の登録：門は全ての道具の前後，メモリの見張りは起動と開始（査読 C02・X01）", sorted((e, m, x.get("matcher")) for e, m, x in M.hook_entries("H")) == [("PreToolUse", "ctx_guard.py", ""), ("PreToolUse", "mem_guard.py", "^(Agent|Task)$"), ("SessionStart", "mem_guard.py", None), ("Stop", "ctx_guard.py", None)])
 def _raises(f):
     try: f(); return False
     except Exception: return True
@@ -218,7 +273,7 @@ os.environ["USERPROFILE"] = os.environ["HOME"] = _uh
 json.dump({"hooks": {"PreToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": '"py.exe" -I -S "/opt/work/AROS/env/ctx_guard.py"'}]}, {"matcher": "^(Agent|Task)$", "hooks": [{"type": "command", "command": '"py.exe" -I -S "/home/u/.claude/hooks/mem_guard.py" agent'}]}]}}, open(os.path.join(_uh, ".claude", "settings.json"), "w", encoding="utf-8"))
 _ad = M.apply_hooks("H"); _sj = json.load(open(os.path.join(_uh, ".claude", "settings.json"), encoding="utf-8"))
 _cmds = [h["command"] for L in _sj["hooks"].values() for e in L for h in e["hooks"]]
-t("hook の移し替え：作業ツリー・~/.claude/hooks を指す既存の門を写しへ移し，引数を保ち，二重に足さない", sum("ctx_guard.py" in c for c in _cmds) == 1 and all(_gd.replace("\\", "/") in c for c in _cmds) and any(c.endswith(" agent") for c in _cmds) and M.apply_hooks("H") == [], (_ad, _cmds))
+t("hook の移し替え：作業ツリー・~/.claude/hooks を指す既存の門を写しへ移し，引数を保ち，二重に足さない", sum("ctx_guard.py" in h["command"] for e in _sj["hooks"]["PreToolUse"] for h in e["hooks"]) == 1 and sum("ctx_guard.py" in h["command"] for e in _sj["hooks"].get("Stop", []) for h in e["hooks"]) == 1 and all(_gd.replace("\\", "/") in c for c in _cmds) and any(c.endswith(" agent") for c in _cmds) and M.apply_hooks("H") == [], (_ad, _cmds))
 for _k, _v in zip(("USERPROFILE", "HOME"), _oh):
     if _v is None: os.environ.pop(_k, None)
     else: os.environ[_k] = _v

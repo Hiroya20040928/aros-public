@@ -120,7 +120,7 @@ def note_theme(j, cmd):
 def how_to_rotate(th):
     home = (cfg().get("home") or "").replace("\\", "/")
     return (f"`python -X utf8 \"{th}/.aros/aros.py\" handoff \"<済み>\" \"<未解決>\" \"<次の一手>\"` の後 `python -X utf8 \"{th}/.aros/aros.py\" rotate`" if th else
-            f"引継ぎ（済み・未解決・次の一手・関係ファイル）をファイルに書き，`python -X utf8 \"{home}/aros.py\" rotate-file \"<そのファイル>\"`")
+            f"引継ぎ（済み・未解決・次の一手・関係ファイル）をファイルに書き，`python -X utf8 \"{home}/aros.py\" rotate-file \"<そのファイル>\"`") + "（rotate は受領まで最長 570 秒待つので，道具の timeout を 600000 ミリ秒にする）"
 
 
 def advice(j, ctx=None):
@@ -149,14 +149,44 @@ def rotations():
         r = jl(p)
         if not r or not r.get("tag"): continue
         age = now - r.get("t", 0)
-        if (r.get("status") == "pending" and age < 1800) or (r.get("status") == "accepted" and now - r.get("accepted_t", r.get("t", 0)) < 7 * 86400): out.append((p, r))
+        if (r.get("status") == "pending" and age < 1800) or (r.get("status") == "reserved" and now - r.get("reserved_t", r.get("t", 0)) < 24 * 3600) or (r.get("status") == "accepted" and now - r.get("accepted_t", r.get("t", 0)) < 7 * 86400): out.append((p, r))
     return out
 
 
+def failed_rotations(sid, within=3600):
+    """この会話の直近の交代票のうち，最後の受領の後に続けて失効（交代の不成立）したものの数"""
+    now = time.time(); rs = []
+    for p in glob.glob(os.path.join(ROT_D, "*.json")):
+        r = jl(p)
+        if r and r.get("from") == sid and now - r.get("t", 0) < within: rs.append(r)
+    n = 0
+    for r in sorted(rs, key=lambda r: r.get("t", 0), reverse=True):
+        if r.get("status") != "expired": break
+        n += 1
+    return n
+
+
 def tag_in(tp, tag):
+    """交代先の判定：会話の最初の利用者の発言（system-reminder を除く）の中に「（交代票 TAG）」の印があるか．
+    12/15：記録の全文に票の名があるかで判定していたため，NOW.md の引継ぎ文に別のテーマの票の名が書かれていただけの会話が
+    その票の交代先と誤認され，takeover 以外の全ての道具を拒否された"""
+    _imp()
     try:
         if os.path.getsize(tp) > 8 * 2 ** 20: return False
-        with open(tp, encoding="utf-8", errors="replace") as f: return tag in f.read()
+        mark = f"交代票 {tag}）"
+        with open(tp, encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                if '"user"' not in ln: continue
+                try: o = json.loads(ln)
+                except ValueError: continue
+                if not isinstance(o, dict) or o.get("type") != "user" or o.get("isMeta"): continue
+                c = (o.get("message") or {}).get("content")
+                if isinstance(c, list): c = "".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
+                if not isinstance(c, str): continue
+                c = re.sub(r"<system-reminder>.*?</system-reminder>", "", c, flags=re.S)
+                if not c.strip(): continue
+                return mark in c  # 最初の利用者の発言だけを見る
+        return False
     except OSError: return False
 
 
@@ -319,6 +349,21 @@ def pre(j):
         c2 = ctx_fast(tp)
         if c2: ctx = c2; wr(cp, str(ctx).encode())
     if ctx >= hard and mode == "block" and not allowed_when_blocked(tool, inp):
+        rsv = [r for p, r in rotations() if r.get("from") == sid and r.get("status") == "reserved"]
+        if rsv:  # 票 16：切断中の交代の予約がある会話は，予約の成立まで上限の拒否を猶予する（上限の 1.125 倍＝既定 180k まで．超えたら交代の道具と引継ぎの書き込みだけ）
+            if ctx < hard * 1.125:
+                if n - int(st.get("reserved_n", -99)) >= 5:
+                    st["reserved_n"] = n; js(os.path.join(D, sid + ".json"), st)
+                    emit("PreToolUse", f"[AROS 交代の予約中] 交代票 {rsv[0]['tag']} は画面の復帰を待つ予約．上限 {hard:,} の拒否を {int(hard * 1.125):,} まで猶予する．小さな作業に絞り，区切りごとに aros.py handoff で引継ぎを更新する．")
+                return
+            return deny(f"[AROS 交代の予約中・上限] 文脈 {ctx:,} トークンが猶予の上限 {int(hard * 1.125):,} を超えた．交代票 {rsv[0]['tag']} は画面の復帰で常駐の監視が実行する．aros.py handoff で引継ぎを更新し，その旨をユーザーに一行で伝えて止まる．")
+        nf = failed_rotations(sid)
+        # 12/15：交代が壊れたまま全ての道具を拒否すると，原因の調査も修正もできず会話が止まる（交代 5 回不成立で停止）．2 回続けて不成立なら拒否を警告に落とす
+        if nf >= 2 and ctx < hard * 1.15:  # 解除は上限の 1.15 倍まで（自動要約の手前で再び拒否．監査 V10-M2）
+            if n - int(st.get("broken_n", -99)) >= 5:
+                st["broken_n"] = n; js(os.path.join(D, sid + ".json"), st)
+                emit("PreToolUse", f"[AROS 交代の不成立] 交代が {nf} 回続けて不成立のため，上限 {hard:,} の拒否を解いた．交代の失敗の原因（失効の理由は ~/.aros/rotations の票の why）を直し，直ちに {how_to_rotate(work_theme(j))} を行う．")
+            return
         return deny(f"[AROS 交代の強制] 文脈 {ctx:,} トークンが上限 {hard:,} を超えた．交代に要る道具だけを通す：{how_to_rotate(work_theme(j))}．交代が成立しない（画面の切断など）ときは，その旨をユーザーに一行で伝えて止まる．")
     msgs = []
     if ctx >= soft and n - int(st.get("warned_n", -99)) >= 5:
@@ -332,8 +377,137 @@ def pre(j):
 def post(j): pre(dict(j, hook_event_name="PreToolUse"))  # 0.5.0 の初版との互換（PostToolUse は登録しない）
 
 
+TITLE_TAIL = 48 * 1024  # 一覧の題は記録の末尾から読まれる（Claude Code 自身も custom-title の行を繰り返し書き足す）
+
+
+def ensure_title(raw):
+    """テーマの会話に，テーマの短い名前（project.json の thread_name）を custom-title として保つ（12/15 ユーザー「名前の適切な改名
+    （AROS開発，研究，ライト，EMS開発など明瞭な名前に）ができていない問題を全スレッドで解決して」）．交代で新しい会話ができるたびに
+    拡張の自動の題（「続きの作業」など）に戻っていた．末尾 TITLE_TAIL にこの名前の行が無いときだけ 1 行書き足す．
+    PreToolUse の間は Claude Code がこの記録に書き込まないので，行の混線は起きない．内部エージェントの記録には書かない"""
+    try:
+        if b"PreToolUse" not in raw or b'"agent_id"' in raw: return
+        th = theme_of(field(raw, b"cwd")); tp = field(raw, b"transcript_path"); sid = field(raw, b"session_id")
+        if not th or not tp or not sid or "/subagents/" in tp.replace("\\", "/") or not tp.endswith(".jsonl"): return
+        pj = rd(os.path.join(th, ".aros", "project.json"), b"")
+        if b"thread_name" not in pj: return
+        _imp(); nm = (json.loads(pj.decode("utf-8", "replace")) or {}).get("thread_name")
+        if not nm or not os.path.basename(tp).startswith(sid): return
+        key = ('"customTitle":' + json.dumps(nm, ensure_ascii=False)).encode("utf-8")
+        with open(tp, "rb") as f:
+            f.seek(0, 2); n = f.tell(); f.seek(max(0, n - TITLE_TAIL)); tail = f.read()
+        if key in tail or not tail.endswith(b"\n"): return
+        line = json.dumps({"type": "custom-title", "customTitle": nm, "sessionId": sid}, ensure_ascii=False, separators=(",", ":"))
+        with open(tp, "ab") as f: f.write((line + "\n").encode("utf-8"))
+    except Exception: pass  # 題の付与の失敗で門を止めない
+
+
+def has_ja(s): return any("\u3040" <= ch <= "\u30ff" or "\u3400" <= ch <= "\u9fff" for ch in s)  # 平仮名・片仮名・漢字（全角の記号だけは数えない）
+
+
+def ja_desc(raw):
+    """シェルの道具の説明文（description）に日本語が無ければ拒否し，日本語で書き直させる（12/16 ユーザー「全て日本語で。ログも。
+    以降、全て日本語でお願いします。AROSにもそのように改良するように言って。」．LLM の記憶に頼らず門で強制する）．拒否したら True"""
+    if b"PreToolUse" not in raw or b'"description"' not in raw or os.environ.get("AROS_JA_DESC") == "0": return False
+    if field(raw, b"tool_name") not in SHELLS: return False
+    d = field(raw, b"description")
+    if "\\u" in d:  # \uXXXX で書かれた場合
+        try: _imp(); d = json.loads('"' + d + '"')
+        except Exception: pass
+    if not d.strip() or has_ja(d): return False
+    _imp(); deny(f"[AROS 日本語] 道具の説明文（description）は日本語で書く（ユーザーの指示：全て日本語で．ログも）．今の説明文「{d[:80]}」を日本語に書き直して同じ命令を呼び直す．")
+    return True
+
+
+def ja_count(s): return sum(1 for ch in s if "\u3040" <= ch <= "\u30ff" or "\u3400" <= ch <= "\u9fff")
+
+
+def last_reply(j):
+    """最後の応答文．入力の last_assistant_message を優先し（記録の書き込みの遅れで 1 つ前を見ない．監査 V24-M1），無ければ記録の末尾から
+    今の回（最後の利用者の発言より後）の応答文だけを取る．合成の応答（<synthetic>・API の失敗の文）は除く"""
+    t = j.get("last_assistant_message")
+    if isinstance(t, str): return t
+    tp = j.get("transcript_path") or ""
+    if not tp or not os.path.isfile(tp): return ""
+    with open(tp, "rb") as f:
+        f.seek(0, 2); n = f.tell(); f.seek(max(0, n - 400000)); lines = f.read().split(b"\n")
+    for ln in reversed(lines):
+        if not ln.strip(): continue
+        try: e = json.loads(ln)
+        except Exception: continue
+        if e.get("isSidechain"): continue
+        m = e.get("message") or {}; c = m.get("content")
+        if e.get("type") == "user":
+            if isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c): continue
+            return ""  # 利用者の発言に達した：今の回に応答文は無い
+        if e.get("type") != "assistant" or m.get("model") == "<synthetic>" or e.get("isApiErrorMessage"): continue
+        t = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text") if isinstance(c, list) else (c if isinstance(c, str) else "")
+        if t.strip(): return t
+    return ""
+
+
+def ja_reply(j):
+    """応答を終える時（Stop），最後の応答文が日本語でなければ差し戻して日本語で書き直させる（12/16 ユーザー「全て日本語で．ログも」．
+    交代・受領の直後・要約の後の報告が英語になる再発を門で止める）．符号の塊・URL・パスや識別子の形の語は数えず，英単語が 5 語以上で
+    日本語の字数がそれより少ない時だけ差し戻す（パスだけの応答を誤って差し戻さず，英文に 1 字の日本語で見逃さない．監査 V24-M2）．
+    keep-running の門が毎回差し戻すので stop_hook_active には頼らない（監査 V24-H1）：同じ応答文を 2 度は差し戻さず，
+    10 分に 3 回までにして無限の差し戻しを防ぐ．内部エージェントは対象外．差し戻したら True"""
+    if j.get("agent_id") or os.environ.get("AROS_JA_REPLY") == "0": return False
+    txt = last_reply(j)
+    if not txt: return False
+    s = re.sub(r"```.*?```", " ", txt, flags=re.S); s = re.sub(r"`[^`\n]*`", " ", s); s = re.sub(r"https?://\S+", " ", s)
+    s = " ".join(w for w in s.split() if not re.search(r"[/\\_.:=]\S", w))  # パス・ファイル名・識別子の形の語
+    en, ja = len(re.findall(r"[A-Za-z]{2,}", s)), ja_count(s)  # 英単語の数と日本語の字数（日本語は 1 字が英語の 1 語ほどの情報を持つ）
+    if en < 5 or ja >= en: return False
+    import hashlib; h = hashlib.sha1(txt.encode("utf-8", "replace")).hexdigest()[:16]
+    sp = os.path.join(D, sid_b(j.get("session_id")) + ".ja"); now_ = time.time()
+    try: st = json.loads(rd(sp, b"{}") or b"{}")
+    except Exception: st = {}
+    hist = [x for x in st.get("t", []) if now_ - x < 600]
+    if st.get("h") == h or len(hist) >= 3: return False
+    os.makedirs(D, exist_ok=True); wr(sp, json.dumps({"h": h, "t": hist + [now_]}).encode("utf-8"))
+    sys.stdout.flush(); sys.stdout.buffer.write((json.dumps({"decision": "block", "reason": "[AROS 日本語] 最後の応答文が日本語でない（ユーザーの指示：全て日本語で．ログも）．同じ内容を日本語で書き直して報告する．"}, ensure_ascii=False) + "\n").encode("utf-8")); sys.stdout.buffer.flush()
+    return True
+
+
+def quota_block(raw):
+    """票 18：常駐の監視が置く 5 時間枠の停止の印（~/.aros/quota_stop.json）があれば，引継ぎの記録と keep-running の印の削除の他は全ての道具を拒否する．
+    （12/17 ユーザー「このアカウントでは絶対に 5h 上限 80% を超過しないように．80% に達したら問答無用で全スレッドの活動を止め」）"""
+    qs = os.path.join(STATE, "quota_stop.json")
+    if b"PreToolUse" not in raw or not os.path.exists(qs): return False
+    _imp(); q = jl(qs, {})
+    num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+    if not (isinstance(q, dict) and isinstance(q.get("acct"), str) and num(q.get("until"))):  # 壊れた印（監査 bef3463-3）：監視が退けて測り直すまでは止め，
+        q = q if isinstance(q, dict) else {}  # 監視が死んで 10 分たっても残っていれば通す（永久の拒否にしない）
+        try:
+            if time.time() - os.path.getmtime(qs) > 600: return False
+        except OSError: return False
+    if num(q.get("until")) and time.time() >= q["until"]: return False  # 期限切れ：監視が外すまでの間は通す
+    if isinstance(q.get("acct"), str):  # 別のアカウントへ替わった後の古い印は通す（監視が止まっていても新しいアカウントを止めない．監査 bef3463-3）
+        try:
+            import hashlib
+            oa = (json.load(open(os.environ.get("AROS_CLAUDE_JSON") or os.path.join(HOME, ".claude.json"), encoding="utf-8")).get("oauthAccount") or {})
+            if oa.get("accountUuid") and hashlib.md5(f"{oa['accountUuid']}|{oa.get('organizationUuid')}".encode()).hexdigest()[:8] != q["acct"]: return False
+        except Exception: pass
+    j = json.loads(raw.decode("utf-8", "replace") or "{}")
+    if j.get("hook_event_name") != "PreToolUse": return False
+    tool, inp = j.get("tool_name") or "", j.get("tool_input") or {}
+    cmd = str(inp.get("command") or ""); m = AROS_CMD.search(cmd)
+    if tool in SHELLS and ((m and m.group(1) in ("handoff", "status", "now", "takeover")) or keep_rm(cmd)): return False
+    until = time.strftime("%H:%M", time.localtime(q["until"])) if q.get("until") else "?"
+    deny(f"[AROS 5 時間枠の停止] このアカウントの 5 時間枠の使用率が推定 {q.get('pct', '?')}% に達した（ユーザーの規則：80% で全スレッドの活動を止める）．"
+         f"道具は aros.py handoff と keep-running の印の削除だけを通す．枠の解放（{until} ごろ）か別のアカウントへの切り替えで常駐の監視が「続き」を送るので，その旨をユーザーに一行で伝えて止まる．")
+    return True
+
+
 def main():
     raw = sys.stdin.buffer.read()
+    if quota_block(raw): return
+    if b'"Stop"' in raw:  # 事象の名前は JSON を読んで決める（応答文に PreToolUse の語があっても取りこぼさない．監査 V24-H2）
+        _imp(); j = json.loads(raw.decode("utf-8", "replace") or "{}")
+        if j.get("hook_event_name") == "Stop": ja_reply(j); return
+    ensure_title(raw)
+    if ja_desc(raw): return
     if fast(raw): return
     _imp(); j = json.loads(raw.decode("utf-8", "replace") or "{}"); ev = j.get("hook_event_name") or "PreToolUse"
     if ev in ("PreToolUse", "PostToolUse"): pre(j)

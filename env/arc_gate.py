@@ -22,7 +22,7 @@ def _arc_root():  # 環境変数 > ~/.aros/config.json の arc_root > ~/.aros/ar
     return r or os.path.join(HOME, ".aros", "arc_archive")
 
 
-ROOT = os.environ.get("ONECOMP_ARC_HOOK_ROOT") or _arc_root()
+ROOT = None  # 長い出力の時だけ決める（設定の読み込みに要る json の import が短い出力の門の時間の大半 0.25 s を占めた．12/15 実測）
 KEEP_DAYS = 14
 
 
@@ -69,6 +69,8 @@ def main():
         return
     if size(payload.get("tool_response")) <= THRESHOLD:
         return
+    global ROOT
+    ROOT = os.environ.get("ONECOMP_ARC_HOOK_ROOT") or _arc_root()
     os.makedirs(ROOT, exist_ok=True)
     env = dict(os.environ, ONECOMP_ARC_HOOK_ROOT=ROOT)
     r = subprocess.run([HOOK, *sys.argv[1:]], input=raw, capture_output=True, env=env, timeout=50)
@@ -84,5 +86,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as e:  # fail-open：元の出力をそのまま通す
-        print(f"arc_gate skipped: {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"arc_gate を省略（例外）：{type(e).__name__}: {e}", file=sys.stderr)
     sys.exit(0)

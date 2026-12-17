@@ -7,7 +7,7 @@
 
 設計（2026-12-14 実測に基づく）：
 - 対象は Bash と PowerShell だけ．Read と Grep は limit・head_limit で既に上限があり，意図して読んだ内容を削ると取り戻しの往復が増えるため外す．
-- ARC のフックは 1 回 0.45 s かかるので，前段の門 arc_gate.py（0.08 s）が 7,000 字を超えた出力だけを ARC に渡す．
+- ARC のフックは 1 回 0.45 s かかるので，前段の門 arc_gate.py（自前の処理は 0.01 s 未満．短い出力では os・sys 以外を読み込まない．12/15 実測）が 7,000 字を超えた出力だけを ARC に渡す．
 - 保存先は ~/.aros/config.json の arc_root（無ければ ~/.aros/arc_archive）．14 日より古い保存は門が 1 日 1 回消す．
 - 取り戻しのコマンド onecomp-arc-recall は読み取り専用で，承認なしで使えるよう permissions.allow に 2 行足す．
 """

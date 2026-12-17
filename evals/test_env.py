@@ -30,20 +30,25 @@ def run(payload, root):
 def main():
     if not (os.path.exists(GATE) and os.path.exists(S.VPY)):  # 汎用版：ARC を入れていない PC では対象外
         print("ARC は未導入のため省略（入れるには python env/arc_setup.py install）"); return
+    import filecmp
+    check("導入先の門が env/arc_gate.py と同じ（導入し忘れた旧版を試験しない．監査 V17-3）", filecmp.cmp(S.GATE_SRC, GATE, shallow=False))
     root = tempfile.mkdtemp(prefix="arc_test_")
     base = {"session_id": "regress", "transcript_path": "", "cwd": root, "hook_event_name": "PostToolUse",
             "tool_name": "Bash", "tool_input": {"command": "x"}}
     small = dict(base, tool_use_id="s", tool_response={"stdout": "短い\n", "stderr": "", "interrupted": False})
-    ts = []
-    for _ in range(5):
+    ts, bare = [], []
+    empty = os.path.join(root, "empty_gate.py"); open(empty, "w").close()  # 比較は空のスクリプトの実行（ファイルの実行の固定費 0.19 s を門の時間に数えない．12/15 実測）
+    for _ in range(5):  # 門と素の起動を交互に測る（別々の時間帯に測ると負荷の揺れを差として拾った．12/15）
         r, dt = run(json.dumps(small), root)
         ts.append(dt)
+        t0 = time.perf_counter(); subprocess.run([VPY, "-I", "-S", empty], input="", capture_output=True, text=True, encoding="utf-8"); bare.append(time.perf_counter() - t0)
     check("短い出力は素通し", r.returncode == 0 and r.stdout == "", r.stdout[:200])
-    bare = []
-    for _ in range(5):
-        t0 = time.perf_counter(); subprocess.run([VPY, "-I", "-S", "-c", "0"], capture_output=True); bare.append(time.perf_counter() - t0)
+    imp = subprocess.run([VPY, "-I", "-S", "-X", "importtime", GATE, "--platform", "claude"], input=json.dumps(small), capture_output=True,
+                         text=True, encoding="utf-8", env=dict(os.environ, ONECOMP_ARC_HOOK_ROOT=root)).stderr
+    heavy = [m for m in ("json", "subprocess", "re", "tempfile") if re.search(rf"\|\s*{m}$", imp, re.M)]
+    check("短い出力の門は json・subprocess などを読み込まない（速度の余裕では拾えない import の回帰を直接見る．監査 V17-1）", not heavy, heavy)
     ts.sort(); bare.sort()
-    check("短い出力の門は Python の起動 + 0.2 s 以内（中央値．負荷に依らない比較）", ts[2] <= bare[2] + 0.2, f"門 {ts[2]:.3f} 起動 {bare[2]:.3f}")
+    check("短い出力の門は空のスクリプトの実行 + 0.2 s 以内（中央値．交互に測る）", ts[2] <= bare[2] + 0.2, f"門 {ts[2]:.3f} 起動 {bare[2]:.3f}")
     body = "\n".join(f"行 {i} 値={i * 7 % 13} 日本語の混じった行" for i in range(1500))
     big = dict(base, tool_use_id="b", tool_response={"stdout": body, "stderr": "警告：末尾", "interrupted": False})
     r, _ = run(json.dumps(big), root)
