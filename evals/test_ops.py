@@ -160,12 +160,15 @@ def rot_start(env_extra):
 def pending_tag(timeout=20):
     end = _tm.time() + timeout
     while _tm.time() < end:
-        for f in (os.listdir(RD) if os.path.isdir(RD) else []):
-            if json.load(open(os.path.join(RD, f), encoding="utf-8")).get("status") == "pending": return f[:-5]
+        for f in (os.listdir(RD) if os.path.isdir(RD) else []):  # 票（*.json）だけ読む：錠 _issue.lock は PID の整数で，読むと AttributeError（Codex 監査）
+            if not f.endswith(".json"): continue
+            try: o = json.load(open(os.path.join(RD, f), encoding="utf-8"))
+            except (OSError, ValueError): continue
+            if isinstance(o, dict) and o.get("status") == "pending": return f[:-5]
         _tm.sleep(0.3)
 pr = rot_start({"AROS_SESSION": "old-sess", "AROS_ROTATE_WAIT": "4"}); o, e = pr.communicate(timeout=60)
-t("交代先が受領しなければ交代は未成立で，交代票は失効（査読 A03・B12）", pr.returncode == 2 and "未成立" in e and all(json.load(open(os.path.join(RD, f), encoding="utf-8"))["status"] == "expired" for f in os.listdir(RD)), e)
-_ex = [f[:-5] for f in os.listdir(RD)][0]; _gn = os.path.join(base, "state", "ctx_guard"); os.makedirs(_gn, exist_ok=True)
+t("交代先が受領しなければ交代は未成立で，交代票は失効（査読 A03・B12）", pr.returncode == 2 and "未成立" in e and all(json.load(open(os.path.join(RD, f), encoding="utf-8"))["status"] == "expired" for f in os.listdir(RD) if f.endswith(".json")), e)
+_ex = [f[:-5] for f in os.listdir(RD) if f.endswith(".json")][0]; _gn = os.path.join(base, "state", "ctx_guard"); os.makedirs(_gn, exist_ok=True)
 _np = os.path.join(_gn, "old-sess.n"); open(_np, "w").write("1"); _xt = json.load(open(os.path.join(RD, _ex + ".json"), encoding="utf-8"))["expired_t"]
 os.utime(_np, (_xt + 60, _xt + 60)); _r1 = subprocess.run([PYX, "-X", "utf8", A, "takeover", _ex], env=dict(os.environ, AROS_SESSION="late-sess"), capture_output=True, text=True, encoding="utf-8", errors="replace")
 os.utime(_np, (_xt - 1, _xt - 1)); _r2 = subprocess.run([PYX, "-X", "utf8", A, "takeover", _ex], env=dict(os.environ, AROS_SESSION="late-sess"), capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -311,8 +314,15 @@ open(os.path.join(G.D, "s-bad.theme"), "wb").write(b"\xff\xfe"); _wb = G.work_th
 t("記録が壊れていても作業フォルダのテーマに落ちる（監査 V07-3）", _sm(_wb, TA), _wb)
 t("窓の題名の照合：フォルダ名の欄の完全一致・● ・(Workspace)・「 - 」入りの名に対応し，AROS2 を AROS と取らない（監査 V07-6）",
   M._title_has("x - AROS - Visual Studio Code", "AROS") and not M._title_has("x - AROS2 - Visual Studio Code", "AROS") and M._title_has("● a.py - AROS (Workspace) - Visual Studio Code", "AROS") and M._title_has("Claude Code - One - Two - Visual Studio Code", "One - Two"))
-_lk = os.path.join(M.STATE_DIR, "release-check.lock"); open(_lk, "w").write("1")
-_rl = _raises(lambda: M.release_check()) if M.IS_BODY else True; _kept = os.path.exists(_lk); os.remove(_lk)
+_lk = os.path.join(M.STATE_DIR, "release-check.lock"); open(_lk, "w").write(str(os.getpid()))  # 生きている PID（偽の PID 1 は死と判定され，試験の中で本物の release-check が走り入れ子が無限に増えた．12/17）
+_rc0 = os.environ.pop("AROS_RELEASE_CHECK", None)  # 錠の判定そのものを確かめる（入れ子の防止で先に拒否されないように）
+try: _rl = _raises(lambda: M.release_check()) if M.IS_BODY else True; _kept = os.path.exists(_lk) and open(_lk).read() == str(os.getpid())
+finally:
+    if _rc0 is not None: os.environ["AROS_RELEASE_CHECK"] = _rc0
+os.remove(_lk)
+os.environ["AROS_RELEASE_CHECK"] = "1"; _rn = _raises(lambda: M.release_check()) if M.IS_BODY else True; _rnk = not os.path.exists(_lk)
+if _rc0 is None: os.environ.pop("AROS_RELEASE_CHECK", None)
+t("release-check の試験の中では release-check を走らせない（入れ子の無限の増殖．12/17）", _rn and _rnk, (_rn, _rnk))
 t("release-check の同時実行は拒否し，他者の錠を消さない（監査 V06-08）", _rl and _kept, (_rl, _kept))
 _gd2 = os.path.join(base, "gd2"); os.makedirs(_gd2, exist_ok=True); _GD0 = M.GATE_D; M.GATE_D = _gd2
 for _g in M.GATES: open(os.path.join(_gd2, _g), "w", encoding="utf-8").write("# old\n")

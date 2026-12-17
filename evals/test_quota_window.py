@@ -111,4 +111,20 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     chk("(r2) C:\\Windows.old の個人のパスは止める", hits(r"x = r'C:\Windows.old\Users\taro'") != "0")  # 擬似パス
     chk("(r3) 他のドライブの Windows は止める", hits("x = 'E:/Windows/x'") != "0")  # 擬似パス
     chk("(r4) 設定のアカウントの先頭 8 字は止める", hits("u = 'abcd1234-aaaa'") != "0")
+    # (s) 監査 8a31c5b の回帰：項が無い・大文字の鍵・鍵の形式・警告の要対処への表示・ログの重複・公開の設定の読み損ね
+    A.CFG.pop("quota_stop", None); chk("(s1b) 個人の規則の無いアカウントは項が無くても警告なし", A._quota_thr("aaaaaaaa") == (None, ""))
+    A.CFG["rc_off"] = {"aaaaaaaa": ["x"]}; _w = A._quota_thr("aaaaaaaa"); chk("(s1) quota_stop の項が無ければ警告（黙って停止を失わない）", _w[0] is None and "quota_stop" in _w[1])
+    A.CFG["quota_stop"] = {}; chk("(s2) {} の明示は警告なし", A._quota_thr("aaaaaaaa") == (None, ""))
+    A.CFG["quota_stop"] = {"AAAAAAAA": 0.8}; chk("(s3) 大文字の鍵も当たる", A._quota_thr("aaaaaaaa") == (0.8, ""))
+    A.CFG["quota_stop"] = {"aaaa": 0.5, "aaaaaaaa": 0.8}; chk("(s4) 誤った鍵は警告し，正しい鍵の停止は保つ", A._quota_thr("aaaaaaaa")[0] == 0.8 and A._quota_thr("bbbbbbbb")[0] is None and "鍵" in A._quota_thr("bbbbbbbb")[1])
+    json.dump({"quota": {"warn": "擬似の警告"}, "rc_warn": "擬似の rc 警告"}, open(A.ACCT_F, "w", encoding="utf-8"))
+    _cw = A.cfg_warnings(); chk("(s5) 監視の警告は check の要対処に出る", any("擬似の警告" in x for x in _cw) and any("擬似の rc 警告" in x for x in _cw))
+    os.remove(A.ACCT_F); chk("(s6) 状態が無ければ要対処なし", A.cfg_warnings() == [])
+    _badc = os.path.join(d, "bad.json"); open(_badc, "w", encoding="utf-8").write("{壊れ")
+    _rp = _sp.run([sys.executable, "-X", "utf8", "-c", "import sys,runpy;sys.argv=['publish.py','--public','--push'];runpy.run_path(r'%s',run_name='x')" % PUB], capture_output=True, text=True, encoding="utf-8", env=dict(os.environ, AROS_DIST=pd, AROS_CONFIG=_badc))
+    chk("(s7) 設定を読めなければ公開の push を中止", _rp.returncode != 0 and "中止" in (_rp.stderr + _rp.stdout))
+    _rp2 = _sp.run([sys.executable, "-X", "utf8", "-c", "import sys,runpy;sys.argv=['publish.py','--public'];runpy.run_path(r'%s',run_name='x')" % PUB], capture_output=True, text=True, encoding="utf-8", env=dict(os.environ, AROS_DIST=pd, AROS_CONFIG=os.path.join(d, "無い.json")))
+    chk("(s9) 設定ファイルが無いだけなら中止しない", "中止" not in (_rp2.stderr + _rp2.stdout))
+    hits("x = 1"); json.dump({"quota_stop": {"ABCD1234": 0.8}}, open(cfgp, "w", encoding="utf-8"))
+    chk("(s8) 大文字の鍵の先頭 8 字も公開の走査で止める", hits("u = 'abcd1234-aaaa'") != "0")
 print("全て合格" if ok else "不合格あり"); raise SystemExit(0 if ok else 1)

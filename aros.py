@@ -565,7 +565,19 @@ def check(c, root, run_tests=True):
                 except subprocess.TimeoutExpired: bad = "時間切れ"
                 if bad:
                     probs.append(f"教訓 {l['id']} の再発防止の試験が不合格（{l['principle'][:40]}）")
+    probs += cfg_warnings()
     return probs
+
+
+def cfg_warnings():
+    """常駐の監視が見つけた設定の誤り（5 時間枠の閾値・rc_off）を要対処に出す．監視のログだけでは誰も読まず，停止が黙って無効のまま走る（監査 8a31c5b-中1）"""
+    try: st = jload(ACCT_F) if os.path.exists(ACCT_F) else {}
+    except Exception: return []
+    out = []
+    w = (st.get("quota") or {}).get("warn") if isinstance(st.get("quota"), dict) else None
+    if w: out.append(f"設定の誤り：{w}")
+    if st.get("rc_warn"): out.append(f"設定の誤り：{st['rc_warn']}")
+    return out
 
 
 # ---------- 引継ぎ・教訓 ----------
@@ -1558,7 +1570,8 @@ def _rc_tick(st, log):
     if not (isinstance(rules, dict) and all(isinstance(v, list) and all(isinstance(n, str) for n in v) for v in rules.values())):  # 型の誤りで規則が黙って効かなくなるのを防ぐ（監査 88b3cfe-2）
         st["rc_warn"] = "設定 rc_off の型が誤り（{アカウントの先頭 8 字: [テーマ名, ...]}）．規則を適用できない"; return
     st.pop("rc_warn", None)
-    off_names = set(rules.get(u, []))
+    rules = {str(k).lower(): v for k, v in rules.items()}  # 大文字で書いた鍵も当てる（監査 8a31c5b-低3）
+    off_names = set(rules.get(u.lower(), []))
     any_names = {n for v in rules.values() for n in v}  # どれかのアカウントで無効の対象になるテーマ
     mine = set(st.get("rc_set", []))
     for r in _theme_roots():
@@ -1600,10 +1613,15 @@ def _num(x): return isinstance(x, (int, float)) and not isinstance(x, bool)
 def _quota_thr(u8):
     """設定 quota_stop からこのアカウントの閾値（0 より大きく 1 以下）を返す．型・範囲の誤りは黙って無効にせず警告を返す（監査 88b3cfe-1）．
     注：使用率はこの PC の会話の記録だけから推定する．Web 版・他の PC での利用は数えないので，保証は「この PC の記録に現れる利用」に限る"""
+    if "quota_stop" not in CFG and not QUOTA_DEF and (u8 or "").lower() in {str(k).lower() for k in (CFG.get("rc_off") or {})} if isinstance(CFG.get("rc_off"), dict) else False:  # 個人の規則のあるアカウントに限る：公開版の新規導入で常時の要対処を出さない（監査-中1）  # 設定の作り直し・複製で項が消えたとき黙って停止を失わない（監査 8a31c5b-中2）．止めないのが意図なら {} を明示する
+        return None, "設定 ~/.aros/config.json に quota_stop の項が無い：5 時間枠の停止はどのアカウントにも働かない（不要なら \"quota_stop\": {} と明示）"
     q = CFG.get("quota_stop") or QUOTA_DEF
     if not isinstance(q, dict): return None, "設定 quota_stop の型が誤り（{アカウントの先頭 8 字: 0〜1 の使用率}）．5 時間枠の停止が働かない"
-    v = q.get(u8 or "")
-    if v is None: return None, ""
+    bad = [k for k in q if not re.fullmatch(r"[0-9a-f]{8}", str(k), re.I)]
+    bw = f"設定 quota_stop の鍵 {bad!r} がアカウントの先頭 8 字（16 進 8 桁）でない．その鍵は無視する" if bad else ""
+    q = {str(k).lower(): x for k, x in q.items() if k not in bad}  # 誤った鍵だけ除き，正しい鍵の停止は保つ（監査-中2）  # 大文字で書いた鍵も当てる（監査 8a31c5b-低3）
+    v = q.get((u8 or "").lower())
+    if v is None: return None, bw
     if not _num(v) or not 0 < v <= 1: return None, f"設定 quota_stop の {u8} の値 {v!r} が 0 より大きく 1 以下の数でない（80% は 0.8）．5 時間枠の停止が働かない"
     return float(v), ""
 
@@ -1715,8 +1733,29 @@ def quota_usage(st, cur, tnow=None):
     return used / full, used, win.get("start"), win.get("end")
 
 
+def _resume_slots():
+    """再開に使える空き：上限（設定 max_active．既定 3）から直近 600 秒（AROS_ACTIVE_S）に記録が動いた会話の数を引く．
+    同じフォルダで同時に動く会話（交代の途中など）も 1 本ずつ数える（監査 wip22b-中）．
+    公式の使用量の画面で消費の主因は同時のセッション（82%．最大 7）：全スレッドを一斉に再開せず，上限までずつ順に再開する（12/17 票 22）"""
+    cap = CFG.get("max_active", 3)
+    if not _num(cap) or cap < 1: cap = 3
+    try: w = float(os.environ.get("AROS_ACTIVE_S", "600"))
+    except ValueError: w = 600.0
+    if not (60 <= w <= 86400): w = 600.0  # 数でない・範囲外は既定へ（監査 wip22b-低4）
+    return int(cap) - len(_active_all(within_s=w))  # 監査 V-wip22-6：道具の最長の実行（600 秒）の間は記録が書かれないので，それより短い窓は動いている会話を数え落とす
+
+
+def _active_all(within_s=600):
+    """直近に記録が動いた，アーカイブされておらず交代で退いていない全ての会話（同じフォルダの複数も数える．同時のセッション数の上限用）"""
+    return _active_scan(within_s, per_folder=False)
+
+
 def _active_latest(within_s=3600):
     """各フォルダの最新でアーカイブされていない会話のうち，直近に動いていたもの（停止の後に「続き」を送る相手）"""
+    return _active_scan(within_s, per_folder=True)
+
+
+def _active_scan(within_s, per_folder):
     best = {}; gone = _rot_retired(); lim = time.time() - within_s
     for p in glob.glob(os.path.join(transcripts_root(), "*", "*.jsonl")):
         sid = os.path.basename(p)[:-6].lower()
@@ -1726,7 +1765,7 @@ def _active_latest(within_s=3600):
         if mt < lim: continue
         cwd = _jsonl_cwd(p)
         if not cwd: continue
-        k = os.path.normcase(os.path.abspath(cwd))
+        k = os.path.normcase(os.path.abspath(cwd)) if per_folder else sid
         if k not in best or mt > best[k][0]: best[k] = (mt, sid, p, cwd)
     return [{"sid": s, "jsonl": p, "cwd": c} for _, s, p, c in best.values() if not _archived_at(os.path.dirname(p), s) and os.path.isdir(c)]
 
@@ -1744,7 +1783,7 @@ def _quota_tick(st, log):
         os.remove(QUOTA_STOP)
         if stop.get("acct") == cur:  # 枠の解放：止めた会話へ「続き」を送る
             L = st.setdefault("limits", {})
-            for x in stop.get("sids", []): L[x["sid"]] = dict(x, reset=stop["until"], kind="quota80", acct=cur, n=0, found=now(), quota=True)
+            for x in stop.get("sids", []): L[x["sid"]] = dict(x, reset=stop["until"], kind="quota80", acct=cur, n=0, found=now(), found_t=time.time(), quota=True)
             log.append(f"5 時間枠が解放された：停止を解き，{len(stop.get('sids', []))} 件の会話へ「続き」を送る")
         else: log.append(f"アカウントが替わった：5 時間枠の停止を解いた（引き継ぎは切り替えの見張りが行う）")
         jsave(ACCT_F, st); stop = None
@@ -1760,9 +1799,12 @@ def _quota_tick(st, log):
             if 0.5 * full0 <= used <= 2 * full0: obs.append(used); q["full"] = sum(obs[-3:]) / len(obs[-3:]); log.append(f"5 時間枠の較正：上限到達の時点の合計 {used:,.0f} → 100% の値 {q['full']:,.0f}")
             else: log.append(f"5 時間枠の較正を見送った：上限到達の時点の合計 {used:,.0f} が既定 {full0:,.0f} から外れすぎ")
             jsave(QUOTA_F, q)
+    _qw0 = (st.get("quota") or {}).get("warn")
     st["quota"] = {"t": now(), "acct8": u8, "pct": round(100 * pct, 1), "used": round(used), "end": we}
     thr, qw = _quota_thr(u8)
-    if qw: st["quota"]["warn"] = qw; log.append(qw)
+    if qw:
+        st["quota"]["warn"] = qw
+        if qw != _qw0: log.append(qw)  # 変わったときだけ記録する（監査 8a31c5b-低4）
     if thr and pct >= thr and we and not stop:
         sids = _active_latest()
         jsave(QUOTA_STOP, {"acct": cur, "pct": round(100 * pct, 1), "until": we, "t": tnow, "sids": sids})
@@ -2626,23 +2668,40 @@ def _limit_tick(st, log):
     seen = set()
     for x in limit_targets():
         seen.add(x["sid"]); o = L.get(x["sid"])
-        if not o or o.get("reset") != x["reset"]: L[x["sid"]] = dict(x, acct=cur, n=0, found=now()); log.append(f"利用制限を検知：{x['sid'][:8]}（{os.path.basename(x['cwd'])}．{x['kind']}．解除 {datetime.datetime.fromtimestamp(x['reset']).strftime('%m/%d %H:%M')}）")
-    for k in [k for k in L if k not in seen and (not L[k].get("quota") or L[k].get("n", 0) >= 5)]: del L[k]  # 再開した・手で続けた・最新でなくなった会話は外す（5 時間枠の停止の再開は送り終えるまで残す）
-    q = st.get("queue", [])
-    for sid, o in list(L.items()):
+        if not o or o.get("reset") != x["reset"]: L[x["sid"]] = dict(x, acct=cur, n=0, found=now(), found_t=time.time()); log.append(f"利用制限を検知：{x['sid'][:8]}（{os.path.basename(x['cwd'])}．{x['kind']}．解除 {datetime.datetime.fromtimestamp(x['reset']).strftime('%m/%d %H:%M')}）")
+    def _moved(o):  # 解除の後に記録が進んだ＝手で続けた・別の経路で再開した（監査 V-wip22b-1：進んだ会話へ「続き」を再送しない）
+        try: return os.path.getmtime(o["jsonl"]) > max(o.get("reset", 0), o.get("found_t", 0)) + 30  # 基準は解除と項の作成の遅い方＋猶予（再監査-3：作成の直後の付随の書き込みで誤って外さない）
+        except (OSError, KeyError, TypeError): return False
+    def _stale(o): return tnow - o.get("found_t", o.get("reset", tnow)) > 86400  # 5 時間枠の停止の項は 24 時間で外す（再監査-3：アカウントが替わったまま残り続けない）
+    for k in [k for k in L if k not in seen and (not L[k].get("quota") or L[k].get("n", 0) >= 5 or _moved(L[k]) or _stale(L[k]))]: del L[k]  # 再開した・手で続けた・最新でなくなった会話は外す（5 時間枠の停止の再開は送り終えるまで残す）
+    q = st.get("queue", []); slots = _resume_slots(); forced = False
+    cap_wait = float(os.environ.get("AROS_CAP_MAX_WAIT_S", "1800"))  # 上限で待つ長さの上限．超えたら周期あたり 1 件だけ上限を越えて通す（監査 V-wip22b-1：飢餓の防止）
+    for sid, o in sorted(L.items(), key=lambda kv: kv[1].get("reset", 0)):  # 早く止まった会話から
         if o.get("acct") and cur and o["acct"] != cur: continue  # アカウントが変わった：会話は続けられないので切り替えの引き継ぎ（_account_tick）に任せる
         if any(y["sid"] == sid for y in q) or _accepted_from(sid) or _pending_from(sid): continue  # 受領待ちの間に送り直さない（二重の交代先を作らない）
         if tnow < o["reset"] + float(os.environ.get("AROS_LIMIT_GRACE_S", "90")) or o.get("n", 0) >= 5: continue
         if tnow - o.get("tried", 0) < float(os.environ.get("AROS_ACCT_RETRY_S", "60")): continue
+        over = False  # cap_t＝空き 0 を最初に見た時刻．空きのある周期で消す（再監査-1：古い cap_t で即座に上限を越えない）
+        if slots <= 0:
+            o.setdefault("cap_t", tnow)
+            if forced or tnow - o["cap_t"] < cap_wait:
+                if o.get("wait") != "cap": o["wait"] = "cap"; log.append(f"利用制限は解除：同時のセッションが上限 {CFG.get('max_active', 3)} に達しているので再開を待つ（{sid[:8]}）")
+                continue
+            over = True
+        else: o.pop("cap_t", None)
         busy = gui_busy()
         if busy or not screen_usable():
-            if not o.get("wait"): o["wait"] = now(); log.append(f"利用制限は解除：画面{'は ' + str(busy) + ' が使用中' if busy else 'が使えない'}ので再開を待つ（{sid[:8]}）")
+            if o.get("wait") in (None, "cap"): o["wait"] = now(); log.append(f"利用制限は解除：画面{'は ' + str(busy) + ' が使用中' if busy else 'が使えない'}ので再開を待つ（{sid[:8]}）")
             continue
+        if over:  # 画面の確認を通った後にだけ上限を越える枠を使う（再監査-2）．記録は会話ごとに 1 回
+            forced = True
+            if not o.get("over_log"): o["over_log"] = 1; log.append(f"上限で {cap_wait / 60:.0f} 分以上待ったので 1 件だけ上限を越えて再開する（{sid[:8]}）")
         o.pop("wait", None); o["tried"] = time.time(); o["n"] = o.get("n", 0) + 1; jsave(ACCT_F, st)
         try: m = limit_resume(o)
         except Exception as e: m = f"{sid[:8]}：失敗（{type(e).__name__}: {e}）"
         log.append(m); st.setdefault("resumes", []).append([now(), m]); st["resumes"] = st["resumes"][-200:]
-        if "再開した" in m or "：成立" in m: o["n"] = 99
+        if "再開した" in m or "：成立" in m: o["n"] = 99; slots -= 1
+        elif "引き継ぐ" in m and "受領なし" in m: slots -= 1  # 受領待ちの引き継ぎも 1 つの会話を動かす（監査-低5）．未成立・失敗は動かしていないので数えない（監査 V-wip22b-3）
         elif "：未成立（画面は " in m and "が使用中" in m: o["n"] -= 1
         elif "時間切れ（PC の負荷）" in m and o.get("slow", 0) < 10: o["n"] -= 1; o["slow"] = o.get("slow", 0) + 1
         jsave(ACCT_F, st)
@@ -2652,9 +2711,11 @@ def _limit_tick(st, log):
 def _pid_alive(pid):
     if os.name == "nt":
         import ctypes
-        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
-        if not h: return False
-        code = ctypes.c_ulong(); ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)); ctypes.windll.kernel32.CloseHandle(h)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True); k32.OpenProcess.restype = ctypes.c_void_p; k32.OpenProcess.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+        k32.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)); k32.CloseHandle.argtypes = (ctypes.c_void_p,)  # 64 ビットのハンドルを切り詰めない（再監査-4）
+        h = k32.OpenProcess(0x1000, False, pid)
+        if not h: return ctypes.get_last_error() == 5  # アクセス拒否は生きている（保護・別の権限の処理）．錠を誤って破らない（監査 V-wip22b-4）
+        code = ctypes.c_ulong(); k32.GetExitCodeProcess(h, ctypes.byref(code)); k32.CloseHandle(h)
         return code.value == 259
     try: os.kill(pid, 0); return True
     except OSError: return False
@@ -3117,16 +3178,19 @@ def release_ok():
 def release_check():
     """本体の全ての回帰試験（evals/test_*.py）を走らせ，全て合格なら版と指紋を記録する（自動配布の門）"""
     if not IS_BODY: raise Refuse("release-check は本体から実行する")
+    if os.environ.get("AROS_RELEASE_CHECK") == "1": raise Refuse("release-check の試験の中から release-check は走らせない（入れ子の無限の増殖を防ぐ．12/17）．試験の外で拒否されたなら環境変数 AROS_RELEASE_CHECK が漏れているので，外して実行し直す（監査 wip22b-低2）")
     # 同時実行の排他（監査 V06-08）：試験は数分かかるため 60 秒で破る汎用の錠は使えない．2 時間より古い錠だけを破る
     lk = os.path.join(STATE_DIR, "release-check.lock"); os.makedirs(STATE_DIR, exist_ok=True)
     try:
-        if time.time() - os.path.getmtime(lk) > 7200: os.remove(lk)
-    except OSError: pass
+        _lp = open(lk, encoding="utf-8").read().strip()
+        if (time.time() - os.path.getmtime(lk) > 7200 or (_lp.isdigit() and not _pid_alive(int(_lp)))) and open(lk, encoding="utf-8").read().strip() == _lp: os.remove(lk)  # 消す直前に錠の中身が読んだ時と同じかを確かめる（監査 V-wip22b-4：割り込んだ別の実行の錠を消さない）  # 止められた実行の錠を 2 時間待たない（12/17：中断で錠が残り関門が拒否）
+    except (OSError, ValueError): pass
     try: fd = os.open(lk, os.O_CREAT | os.O_EXCL | os.O_WRONLY); os.write(fd, str(os.getpid()).encode()); os.close(fd)
     except FileExistsError: raise Refuse(f"別の release-check が実行中（{lk}）．終わってからやり直す")
     try: return _release_check()
     finally:
-        try: os.remove(lk)
+        try:
+            if open(lk, encoding="utf-8").read().strip() == str(os.getpid()): os.remove(lk)  # 自分の錠だけを消す（再監査-5）
         except OSError: pass
 
 

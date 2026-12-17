@@ -86,7 +86,14 @@ def jl(p, d=None):
 def js(p, o):
     os.makedirs(os.path.dirname(p), exist_ok=True); t = p + f".{os.getpid()}.tmp"
     with open(t, "w", encoding="utf-8") as f: json.dump(o, f, ensure_ascii=False)
-    os.replace(t, p)
+    for i in range(20):  # Windows は読み手が開いている間の置き換えを拒否する（12/17：calls の記録で PermissionError，門が失敗）
+        try: os.replace(t, p); return
+        except PermissionError:
+            if i == 19:
+                try: os.remove(t)
+                except OSError: pass
+                raise
+            import time; time.sleep(0.02 * (1 + i % 5))
 
 
 def work_theme(j):
@@ -281,7 +288,8 @@ def limits_cached():  # (目安, 上限, テーマ内の強制, テーマ外の�
 
 
 def err_new(sid):  # 門の失敗の記録が，この会話に最後に知らせた後に増えたか
-    try: return os.path.getmtime(os.path.join(D, "errors.log")) > (os.path.getmtime(os.path.join(D, sid + ".err")) if os.path.exists(os.path.join(D, sid + ".err")) else 0)
+    # 知らせた記録が無い会話（交代先など）には直近 10 分の失敗だけを知らせる．会話の始まる前の古い失敗で誤って警告しない
+    try: return os.path.getmtime(os.path.join(D, "errors.log")) > (os.path.getmtime(os.path.join(D, sid + ".err")) if os.path.exists(os.path.join(D, sid + ".err")) else __import__('time').time() - 600)
     except OSError: return False
 
 
