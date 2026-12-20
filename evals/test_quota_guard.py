@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     A._quota_tick(st, log); chk("(b0) 80% 未満では止めない", not os.path.exists(A.QUOTA_STOP))
     with open(jp, "a", encoding="utf-8") as f: f.write(line(tnow - 60, "m3", 4))  # +20 → 820
     A._quota_tick(st, log); s = json.load(open(A.QUOTA_STOP, encoding="utf-8")) if os.path.exists(A.QUOTA_STOP) else {}
-    chk("(b) 対象のアカウントで 80% に達したら停止の印を置く", s.get("pct", 0) >= 80 and abs(s.get("until", 0) - (tnow - 600 + 5 * 3600)) < 2 and s.get("sids") and s["sids"][0]["sid"] == sid)
+    chk("(b) 対象のアカウントで 80% に達したら停止の印を置く", s.get("pct", 0) >= 80 and abs(s.get("until", 0) - ((tnow - 600) // 600 * 600 + 5 * 3600)) < 2 and s.get("sids") and s["sids"][0]["sid"] == sid)
 
     gate = os.path.join(ROOT, "env", "ctx_guard.py")
     def run_gate(tool, inp):
@@ -66,5 +66,6 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
 
     st2 = {"limits": {"z": {"acct": cur, "kind": "five_hour", "reset": time.time() + 3600}}, "quota_t": 0}
     A._quota_tick(st2, log); q = json.load(open(A.QUOTA_F, encoding="utf-8"))
-    chk("(h) 本物の上限到達で 100% の値を較正し直す", q.get("calib") and abs(q["full"] - q["calib"][-1]) < 1)
+    cb = (q.get("calib_by") or {}).get(cur) or []
+    chk("(h) 本物の上限到達で今のアカウントの 100% の値を較正し直す（共通の既定は変えない．監査 670b375-3）", cb and abs(q["full_by"][cur] - cb[-1]) < 1 and "full" not in q)
 print("全て合格" if ok else "不合格あり"); raise SystemExit(0 if ok else 1)

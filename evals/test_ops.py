@@ -260,6 +260,8 @@ t("門の速い経路：json を使わずに会話 ID・パスを取り，文脈
 _ = [x for x in os.listdir(RD)] and [os.remove(os.path.join(RD, x)) for x in os.listdir(RD)]
 t("門の速い経路：目安を超えた会話は遅い経路（警告・拒否）へ回し，aros.py の呼び出しも遅い経路で記録する", G.fast(raw) is False and G.fast(raw.replace(b"Read", b"Bash").replace(b"file_path", b"command").replace(b"C:", b"aros.py status C:")) is False)
 G._imp(); t("門：aros.py を直接呼ぶ 1 文だけを認め，連結・別の命令の引数の中の aros.py は認めない（監査 0.5-4）", G.AROS_CMD.search("git diff -- aros.py env") is None and G.AROS_CMD.search("rm -rf x; python aros.py status") is None and G.AROS_CMD.search('python -X utf8 ".aros/aros.py" handoff a b c').group(1) == "handoff" and '"deny"' in gate("PreToolUse", "big", "Bash", {"command": "rm -rf x; python aros.py status"}))
+_spc = ['python -X utf8 "/opt/One Drive - 大学/T/.aros/aros.py" ', "python -X utf8 '/opt/One Drive/T/.aros/aros.py' ", "python -X utf8 .aros/aros.py "]
+t("門：空白を含むフォルダの絶対パスの takeover・handoff を認め，引用符の外の空白・連結は認めない（12/18 テレメトリの受領の拒否）", all((G.AROS_CMD.search(c + v + " R1") or [0, 0])[1] == v for c in _spc for v in ("takeover", "handoff")) and G.AROS_CMD.search('python "/opt/a b/x.py" aros.py takeover R1') is None and G.AROS_CMD.search(_spc[0] + "takeover R1; rm x") is None)
 t("文脈の見張り：目安を超えたら交代の手順を返し，下回れば何もしない", G.advice({"transcript_path": os.path.join(PD, "p", "s1.jsonl"), "cwd": TA}) and "rotate" in G.advice({"transcript_path": os.path.join(PD, "p", "s1.jsonl"), "cwd": TA}) and G.advice({"transcript_path": os.path.join(PD, "p", "s1", "subagents", "a1.jsonl")}) is None)
 os.remove(os.path.join(TC, "knowledge", "DEAD_ENDS.md"))
 _sh.copytree(os.path.join(os.path.dirname(A), "templates"), os.path.join(H, "templates"), dirs_exist_ok=True)

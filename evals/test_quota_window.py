@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     jp2 = os.path.join(tr, "p", "22222222-2222-3333-4444-555555555555.jsonl")
     with open(jp2, "w", encoding="utf-8") as f: f.write(line(tnow - 3600, "b1", 100))
     pct, used, ws, we = A.quota_usage({}, A.acct_now(), tnow)
-    chk("(k) 枠は 1 時間前の応答から始まり，前の枠の応答を数えない", ws and abs(ws - (tnow - 3600)) < 2 and round(used) == 500)
+    chk("(k) 枠は 1 時間前の応答（10 分単位に切り捨て）から始まり，前の枠の応答を数えない", ws and ws == (tnow - 3600) // 600 * 600 and round(used) == 500)
     chk("(l) 記録をまたぐ同じ応答は 1 回", round(used) == 500)
 
     open(A.QUOTA_F, "w", encoding="utf-8").write("{壊れ")
@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         f.write(line(tnow - 17 * H, "z0", 100) + line(tnow - 12 * H, "w1a", 100) + line(tnow - 8 * H, "w1b", 100) + line(tnow - 6.5 * H, "w2a", 100)
                 + line(tnow - 4.8 * H, "w2b", 100) + line(tnow - 2 * H, "w2c", 100) + line(tnow - 1 * H, "w3a", 100))
     _, used, ws, we = A.quota_usage({}, A.acct_now(), tnow)
-    chk("(o1) 5 時間以上の空白（-17h→-12h）を錨に枠を連ね，今の枠は -1h から（前の枠の応答を数えない）", ws and abs(ws - (tnow - H)) < 2 and round(used) == 500)
+    chk("(o1) 5 時間以上の空白（-17h→-12h）を錨に枠を連ね，今の枠は -1h から（前の枠の応答を数えない）", ws and ws == (tnow - H) // 600 * 600 and round(used) == 500)
     # (o2) 錨が無い（遡った 24 時間ずっと 5 時間未満の間隔）：直近 5 時間の全てを数え，解除は今から 5 時間後（安全側）
     A._QCACHE.clear(); os.path.exists(A.QUOTA_F) and os.remove(A.QUOTA_F)
     with open(jq, "w", encoding="utf-8") as f: f.write("".join(line(tnow - k * H, f"c{k}", 100) for k in range(24, 0, -4)))  # -24,-20,...,-4

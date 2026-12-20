@@ -28,7 +28,7 @@ AROS_CMD = None
 def _imp():
     global json, re, glob, time, AROS_CMD
     import json, re, glob, time
-    if AROS_CMD is None: AROS_CMD = _Strict(re.compile(r"^\s*(?:cd\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s*&&\s*)?(?:AROS_\w+=\S+\s+)*\"?[\w:/\\. -]*py(?:thon)?[\d.]*(?:\.exe)?\"?\s+(?:-X\s+utf8\s+)?\"?[^\"\s]*aros\.py\"?\s+(?:-p\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s+)?([a-z-]+)"))
+    if AROS_CMD is None: AROS_CMD = _Strict(re.compile(r"^\s*(?:cd\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s*&&\s*)?(?:AROS_\w+=\S+\s+)*\"?[\w:/\\. -]*py(?:thon)?[\d.]*(?:\.exe)?\"?\s+(?:-X\s+utf8\s+)?(?:\"[^\"]*aros\.py\"|'[^']*aros\.py'|[^\"'\s]*aros\.py)\s+(?:-p\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s+)?([a-z-]+)"))
 
 
 class _Strict:  # aros.py を直接呼ぶ 1 文だけを認める（連結・置換・別の命令の引数の中の aros.py は認めない．監査 0.5-4）
@@ -215,10 +215,15 @@ def allowed_when_blocked(tool, inp, takeover_only=False):
 
 
 def deny(msg):
+    if _PACE: msg = msg + "\n" + _PACE.pop()
     sys.stdout.flush(); sys.stdout.buffer.write((json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": msg}}, ensure_ascii=False) + "\n").encode("utf-8")); sys.stdout.buffer.flush()
 
 
+_PACE = []  # 5 時間枠の配分の知らせ：同じ呼び出しの他の門の出力（拒否・知らせ）に添えるか，最後に単独で出す（監査 票23-中3：他の門の検査を飛ばさない）
+
+
 def emit(event, msg):  # 呼び出し元の標準出力の文字コードに依らず UTF-8 で書く（Claude Code は UTF-8 で読む）
+    if _PACE: msg = _PACE.pop() + "\n" + msg
     sys.stdout.flush(); sys.stdout.buffer.write((json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": msg}}, ensure_ascii=False) + "\n").encode("utf-8")); sys.stdout.buffer.flush()
 
 
@@ -478,6 +483,60 @@ def ja_reply(j):
     return True
 
 
+def _acct_other(acct):
+    """今のアカウント（~/.claude.json）が印のアカウント acct と違うと確かめられたときだけ True"""
+    try:
+        import hashlib
+        oa = (json.load(open(os.environ.get("AROS_CLAUDE_JSON") or os.path.join(HOME, ".claude.json"), encoding="utf-8")).get("oauthAccount") or {})
+        return bool(oa.get("accountUuid")) and hashlib.md5(f"{oa['accountUuid']}|{oa.get('organizationUuid')}".encode()).hexdigest()[:8] != acct
+    except Exception: return False
+
+
+PACE_GRACE_S = 900  # 一時停止の印から区切りの引継ぎを書くまでの猶予．過ぎたら引継ぎの他を拒否する
+
+
+def pace_block(raw):
+    """票 23：常駐の監視が 5 時間枠の配分で置く，この会話の一時停止の印（~/.aros/pace_pause/<sid>.json）．
+    段階 1（引継ぎの前・猶予の内）：道具は通し，区切りで aros.py handoff を書いて止まるよう知らせる（3 分に 1 回）．
+    段階 2（引継ぎの後か猶予の後）：aros.py の handoff・status・now・takeover と keep-running の印の削除の他を拒否する．
+    （12/18 ユーザー「意図的に抑えるセッションは，きれいに切れるように一旦停止する．ぶつ切りは引き継ぎ精度的にも良くない」）"""
+    if b"PreToolUse" not in raw or not os.path.isdir(os.path.join(STATE, "pace_pause")): return False
+    _imp(); j = json.loads(raw.decode("utf-8", "replace") or "{}")
+    if j.get("hook_event_name") != "PreToolUse": return False
+    sid = str(j.get("session_id") or "").lower()
+    if not re.fullmatch(r"[0-9a-f-]{36}", sid): return False
+    p = os.path.join(STATE, "pace_pause", sid + ".json")
+    if not os.path.exists(p): return False
+    m = jl(p, {}); num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+    if not (isinstance(m, dict) and num(m.get("until")) and num(m.get("t")) and isinstance(m.get("acct"), str)): return False  # 壊れた印は止めない（監視が退ける）
+    tn = time.time()
+    if tn >= m["until"] or _acct_other(m["acct"]): return False
+    tool, inp = j.get("tool_name") or "", j.get("tool_input") or {}
+    cmd = str(inp.get("command") or ""); a = AROS_CMD.search(cmd)
+    if tool in SHELLS and ((a and a.group(1) in ("handoff", "status", "now", "takeover", "issue", "pace-off")) or keep_rm(cmd)): return False  # pace-off の権限は aros.py が確かめる（本体のフォルダの会話だけ）
+    ex = jl(os.path.join(STATE, "pace_off.json"), {}); ex = ex.get(sid) if isinstance(ex, dict) else None
+    if isinstance(ex, dict) and num(ex.get("until")) and tn < ex["until"]: return False  # 管理の会話が理由を記録して解除した
+    hp = os.path.join(str(m.get("cwd") or j.get("cwd") or ""), "management", "HANDOFF.md")
+    try: done = os.path.getmtime(hp) > m["t"]
+    except OSError: done = False
+    until = time.strftime("%H:%M", time.localtime(m["until"]))
+    how = ("aros.py handoff で済み・未解決・次の一手・判断を書き，keep-running の印を外して" if os.path.exists(hp)
+           else "今の状態と次の一手を応答に短くまとめ，keep-running の印を外して")
+    if done or tn - m["t"] > PACE_GRACE_S:
+        deny(f"[AROS 5 時間枠の配分] この会話は解除（{until}）まで一時停止中．"
+             + ("引継ぎは書けている．" if done else f"猶予を過ぎたので，{how}止まる．") + f"{until} の後に常駐の監視が「続き」を送る．その旨をユーザーに一行で伝えて止まる．")
+        return True
+    told = p[:-5] + ".told"
+    try:
+        if tn - os.path.getmtime(told) < 180: return False
+    except OSError: pass
+    try: open(told, "w").close()
+    except OSError: pass
+    _PACE.append(f"[AROS 5 時間枠の配分] 5 時間枠を解除（{until}）の直前まで使い切るため，常駐の監視がこの会話を一時停止の対象にした（見込み {m.get('proj', '?')}%＞目標 {m.get('target', '?')}%）．"
+         f"今の作業を小さな区切りまで進め（{int((PACE_GRACE_S - (tn - m['t'])) / 60)} 分以内），{how}止まる．{until} の後に常駐の監視が「続き」を送る．")
+    return False
+
+
 def quota_block(raw):
     """票 18：常駐の監視が置く 5 時間枠の停止の印（~/.aros/quota_stop.json）があれば，引継ぎの記録と keep-running の印の削除の他は全ての道具を拒否する．
     （12/17 ユーザー「このアカウントでは絶対に 5h 上限 80% を超過しないように．80% に達したら問答無用で全スレッドの活動を止め」）"""
@@ -491,26 +550,29 @@ def quota_block(raw):
             if time.time() - os.path.getmtime(qs) > 600: return False
         except OSError: return False
     if num(q.get("until")) and time.time() >= q["until"]: return False  # 期限切れ：監視が外すまでの間は通す
-    if isinstance(q.get("acct"), str):  # 別のアカウントへ替わった後の古い印は通す（監視が止まっていても新しいアカウントを止めない．監査 bef3463-3）
-        try:
-            import hashlib
-            oa = (json.load(open(os.environ.get("AROS_CLAUDE_JSON") or os.path.join(HOME, ".claude.json"), encoding="utf-8")).get("oauthAccount") or {})
-            if oa.get("accountUuid") and hashlib.md5(f"{oa['accountUuid']}|{oa.get('organizationUuid')}".encode()).hexdigest()[:8] != q["acct"]: return False
-        except Exception: pass
+    if isinstance(q.get("acct"), str) and _acct_other(q["acct"]): return False  # 別のアカウントへ替わった後の古い印は通す（監視が止まっていても新しいアカウントを止めない．監査 bef3463-3）
     j = json.loads(raw.decode("utf-8", "replace") or "{}")
     if j.get("hook_event_name") != "PreToolUse": return False
     tool, inp = j.get("tool_name") or "", j.get("tool_input") or {}
     cmd = str(inp.get("command") or ""); m = AROS_CMD.search(cmd)
-    if tool in SHELLS and ((m and m.group(1) in ("handoff", "status", "now", "takeover")) or keep_rm(cmd)): return False
-    until = time.strftime("%H:%M", time.localtime(q["until"])) if q.get("until") else "?"
-    deny(f"[AROS 5 時間枠の停止] このアカウントの 5 時間枠の使用率が推定 {q.get('pct', '?')}% に達した（ユーザーの規則：80% で全スレッドの活動を止める）．"
-         f"道具は aros.py handoff と keep-running の印の削除だけを通す．枠の解放（{until} ごろ）か別のアカウントへの切り替えで常駐の監視が「続き」を送るので，その旨をユーザーに一行で伝えて止まる．")
+    if tool in SHELLS and ((m and m.group(1) in ("handoff", "status", "now", "takeover", "issue", "pace-off")) or keep_rm(cmd)): return False
+    until = time.strftime("%m/%d %H:%M", time.localtime(q["until"])) if q.get("until") else "?"
+    wk = "週" if q.get("kind") == "week" else "5 時間枠"
+    deny(f"[AROS {wk}の停止] このアカウントの{wk}の使用率が推定 {q.get('pct', '?')}% に達した（ユーザーの規則：アカウントごとの閾値で全スレッドの活動を止める）．"
+         f"道具は aros.py の handoff・status・now・issue（不具合の届け出）と keep-running の印の削除だけを通す．枠の解放（{until} ごろ）か別のアカウントへの切り替えで常駐の監視が「続き」を送るので，その旨をユーザーに一行で伝えて止まる．")
     return True
 
 
 def main():
+    try: _main()
+    finally:
+        if _PACE: emit("PreToolUse", _PACE.pop())
+
+
+def _main():
     raw = sys.stdin.buffer.read()
     if quota_block(raw): return
+    if pace_block(raw): return
     if b'"Stop"' in raw:  # 事象の名前は JSON を読んで決める（応答文に PreToolUse の語があっても取りこぼさない．監査 V24-H2）
         _imp(); j = json.loads(raw.decode("utf-8", "replace") or "{}")
         if j.get("hook_event_name") == "Stop": ja_reply(j); return

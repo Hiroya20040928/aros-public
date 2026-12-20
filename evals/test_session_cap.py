@@ -1,5 +1,5 @@
 """票 22 の試験：利用制限の解除の後の再開で，同時に動く会話を上限（設定 max_active）までに抑える．
-(a) 空きは上限から直近に動いた会話の数を引いた値．(b) 上限が誤った値なら既定 3．
+(a) 空きは上限から直近に動いた会話の数を引いた値．(b) 上限が未設定・誤った値なら上限なし（票 23．12/18 ユーザー「同時に動くのを抑える必要はない」）．
 (c) 空きが 1 なら 3 件の止まった会話のうち 1 件だけ再開し，早く止まった会話を先にする．残りは次の周期に回す（消さない）．
 (d) 空きが 0 なら 1 件も送らず，待ちの理由を 1 回だけ記録する．"""
 import importlib.util, json, os, sys, tempfile, time
@@ -14,14 +14,15 @@ def chk(name, cond):
 
 with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     tr = os.path.join(d, "projects"); sd = os.path.join(d, "state"); os.makedirs(sd); os.makedirs(os.path.join(tr, "p"))
-    os.environ.update(AROS_STATE_DIR=sd, AROS_SHARED=os.path.join(d, "shared"), AROS_CLAUDE_JSON=os.path.join(d, "cj.json"), AROS_TRANSCRIPTS=tr, AROS_LIMIT_SCAN_S="0", AROS_LIMIT_GRACE_S="0")
+    os.environ.update(AROS_RESUME_GAP_S="0", AROS_STATE_DIR=sd, AROS_SHARED=os.path.join(d, "shared"), AROS_CLAUDE_JSON=os.path.join(d, "cj.json"), AROS_TRANSCRIPTS=tr, AROS_LIMIT_SCAN_S="0", AROS_LIMIT_GRACE_S="0")
     sp = importlib.util.spec_from_file_location("aros_cap", os.path.join(ROOT, "aros.py")); A = importlib.util.module_from_spec(sp); sp.loader.exec_module(A)
     for i in range(2):  # 直近に動いた会話 2 件（フォルダは別）
         w = os.path.join(d, f"w{i}"); os.makedirs(w); sid = f"{i}{i}{i}{i}{i}{i}{i}{i}-0000-4000-8000-00000000000{i}"
         open(os.path.join(tr, "p", sid + ".jsonl"), "w", encoding="utf-8").write(json.dumps({"type": "user", "cwd": w, "sessionId": sid}) + "\n")
     A.CFG["max_active"] = 3; chk("(a) 空き＝上限 3 − 動いている 2", A._resume_slots() == 1)
-    A.CFG["max_active"] = "x"; chk("(b) 上限の誤りは既定 3", A._resume_slots() == 1)
-    A.CFG["max_active"] = 0; chk("(b2) 0 も既定 3", A._resume_slots() == 1)
+    A.CFG["max_active"] = "x"; chk("(b) 上限の誤りは上限なし", A._resume_slots() >= 10 ** 5)
+    A.CFG["max_active"] = 0; chk("(b2) 0 も上限なし", A._resume_slots() >= 10 ** 5)
+    A.CFG.pop("max_active"); chk("(b3) 未設定は上限なし（既定）", A._resume_slots() >= 10 ** 5)
     for j in range(2):  # (a2) 同じフォルダで同時に動く 2 本も 2 と数える（監査 wip22b-中）
         sid = f"aaaaaaa{j}-0000-4000-8000-00000000000{j}"
         open(os.path.join(tr, "p", sid + ".jsonl"), "w", encoding="utf-8").write(json.dumps({"type": "user", "cwd": os.path.join(d, "w0"), "sessionId": sid}) + "\n")
