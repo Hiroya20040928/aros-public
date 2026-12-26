@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     acct = hashlib.md5(b"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa|o").hexdigest()[:8]
     os.environ.update(AROS_STATE_DIR=sd, AROS_SHARED=os.path.join(d, "shared"), AROS_CLAUDE_JSON=cj, AROS_TRANSCRIPTS=tr, AROS_PACE_S="0", KEEP_RUNNING_LOG=os.path.join(d, "stop_hook.log"))
     sp = importlib.util.spec_from_file_location("aros_pace", os.path.join(ROOT, "aros.py")); A = importlib.util.module_from_spec(sp); sp.loader.exec_module(A)
-    A.CFG.pop("quota_stop", None); A.CFG.pop("pace_target", None); A.CFG.pop("rc_off", None)
+    A.CFG.pop("quota_stop", None); A.CFG.pop("pace_target", None); A.CFG.pop("rc_off", None); A.CFG.pop("quota_override", None)  # 本物の設定の期限つき特例を試験へ持ち込まない
 
     # (a)(b) 見込みの計算
     pa, rl, pj = A._pace_plan(0.5, 1000, 3600, {"a": 0.1, "b": 0.05, "c": 0.02}, {}, 0.99)
@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     tn = time.time()
     A.quota_usage = lambda st, cur, t=None: (0.5, 0, tn - 3600, tn + 3600)
     A._active_all = lambda within_s=600: [{"sid": S1, "jsonl": os.path.join(tr, "p", S1 + ".jsonl"), "cwd": w}, {"sid": S2, "jsonl": "x2", "cwd": w}]
-    A._active_latest = lambda within_s=3600: [{"sid": S1}]  # S1 はフォルダの最新
+    A._active_latest = lambda within_s=3600, where="": [{"sid": S1}]  # S1 はフォルダの最新
     full = A.QUOTA_FULL0; dt = A.PACE_WIN_S
     A._quota_by_sid = lambda t_from: {S1: 0.3 * full / 3600 * (tn - t_from), S2: 0.05 * full / 3600 * (tn - t_from)}  # 1 時間で S1 は 30%，S2 は 5%
     st, log = {}, []; A._pace_tick(st, log)
@@ -66,6 +66,14 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     chk("(d3) 記録と状態", any("一時停止" in x for x in log) and st["pace"]["paused"] == [S1])
     st["pace_t"] = 0; A._pace_tick(st, log)
     chk("(d4) 止めた会話の消費は数えず，同じ印を重ねない", st["pace"]["paused"] == [S1] and sum("一時停止する" in x for x in log) == 1)
+    import datetime as _dt
+    A.CFG["quota_override"] = {"until": (_dt.datetime.now() + _dt.timedelta(hours=1)).isoformat(timespec="minutes"), "names": ["quota_stop", "quota_week_stop"], "quote": "試験"}
+    st["pace_t"] = 0; lg = []; A._pace_tick(st, lg)
+    chk("(d5) 期限つきの特例の間は止めた会話を外し「続き」の列へ，新たに止めない（12/22 ユーザー「上限とか今週は完全に無視」）",
+        not os.path.exists(m1) and not os.path.exists(os.path.join(A.PACE_DIR, S2 + ".json")) and S1 in st.get("limits", {}) and st["pace"].get("override") and any("特例" in x for x in lg))
+    A.CFG["quota_override"]["until"] = (_dt.datetime.now() - _dt.timedelta(minutes=1)).isoformat(timespec="minutes")
+    st = {}; A._pace_tick(st, []); chk("(d6) 特例の期限を過ぎれば元の配分に戻る（見込み 120% で S1 を止める）", os.path.exists(m1))
+    A.CFG.pop("quota_override"); st = {}; A.jsave(m1, o)
     A.quota_usage = lambda st, cur, t=None: (0.5, 0, tn - 3600, tn + 600)  # 残り 10 分：戻しても 0.5+0.7×600/3600≒0.62≦0.89
     st["pace_t"] = 0; A._pace_tick(st, log)
     chk("(e1) 見込みが目標より十分に下回れば早めに外し，「続き」の列へ入れる", not os.path.exists(m1) and st["limits"][S1]["kind"] == "pace" and st["limits"][S1]["quota"])
@@ -73,20 +81,20 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     chk("(e2) 枠の終わりで外し，「続き」の列へ（解除の時刻＝枠の終わり）", not os.path.exists(m1) and abs(st["limits"][S1]["reset"] - (time.time() - 5)) < 3)
     st = {}; A.jsave(m1, {"sid": S1, "jsonl": "x", "cwd": w, "until": "壊れ"}); A._pace_tick(st, [])
     chk("(e6) 壊れた印も sid・jsonl・cwd が読めれば外して「続き」の列へ（監査 票23-低6）", not os.path.exists(m1) and S1 in st.get("limits", {}))
-    A._active_latest = lambda within_s=3600: []; st = {}; A.jsave(m1, dict(o, until=time.time() - 5)); A._pace_tick(st, [])
+    A._active_latest = lambda within_s=3600, where="": []; st = {}; A.jsave(m1, dict(o, until=time.time() - 5)); A._pace_tick(st, [])
     chk("(e3) フォルダの最新でない会話（同じフォルダの別の会話・アーカイブ済み）は外すだけで再開しない（監査 票23-中1）", not os.path.exists(m1) and S1 not in st.get("limits", {}))
-    A._active_latest = lambda within_s=3600: [{"sid": S1}]
+    A._active_latest = lambda within_s=3600, where="": [{"sid": S1}]
     _an = A.acct_now; A.acct_now = lambda: None; st = {}; A.jsave(m1, dict(o, until=time.time() - 5)); A._pace_tick(st, [])
     chk("(e7) アカウントが一時的に読めない周回は印を外さない（監査 票23再-中1）", os.path.exists(m1) and S1 not in st.get("limits", {}))
     A.acct_now = _an
-    _al = A._active_latest; A._active_latest = lambda within_s=3600: (_ for _ in ()).throw(OSError("試験の例外")); st, lg = {}, []; A._pace_tick(st, lg)
+    _al = A._active_latest; A._active_latest = lambda within_s=3600, where="": (_ for _ in ()).throw(OSError("試験の例外")); st, lg = {}, []; A._pace_tick(st, lg)
     chk("(e8) 外しの途中の例外では印を残して次の周回で再試行（監査 票23再-中2）", os.path.exists(m1) and any("再試行" in x for x in lg))
     A._active_latest = _al; st = {}; A._pace_tick(st, [])
     chk("(e8b) 次の周回で外して「続き」の列へ（保存の後に印を消す）", not os.path.exists(m1) and S1 in A.jload(A.ACCT_F).get("limits", {}))
-    A._active_latest = lambda within_s=3600: [{"sid": S1, "jsonl": "x", "cwd": w}]; open(m1, "w", encoding="utf-8").write('{"sid": "' + S1 + '", "jso')
+    A._active_latest = lambda within_s=3600, where="": [{"sid": S1, "jsonl": "x", "cwd": w}]; open(m1, "w", encoding="utf-8").write('{"sid": "' + S1 + '", "jso')
     st = {}; A._pace_tick(st, [])
     chk("(e9) JSON として壊れた印もファイル名の sid から記録を引いて「続き」の列へ（監査 票23再-低3）", not os.path.exists(m1) and S1 in st.get("limits", {}))
-    A._active_latest = lambda within_s=3600: [{"sid": S1}]
+    A._active_latest = lambda within_s=3600, where="": [{"sid": S1}]
     A.quota_usage = lambda st, cur, t=None: (0.95, 0, tn - 3600, tn + 600); A._quota_by_sid = lambda t_from: {S1: 9 * full / 3600 * (tn - t_from), S2: full / 3600 * (tn - t_from)}
     st = {}; A._pace_tick(st, []); chk("(e4) 残り 30 分未満は新たに止めない（監査 票23-中2）", not os.path.exists(m1))
     A.quota_usage = lambda st, cur, t=None: (0.5, 0, tn - 3600, tn + 5 * 3600); st = {}; A._pace_tick(st, [])
@@ -134,7 +142,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     chk("(q5) 解除した会話は門が直ちに通す", not Q.pace_block(ev("ls")) and not dn)
     off = open(A.PACE_OFF, encoding="utf-8").read(); os.remove(A.PACE_OFF)
     chk("(q6) 解除が無ければ止め，pace-off の命令だけ通す", Q.pace_block(ev("ls")) and not Q.pace_block(ev('python -X utf8 "E:/x/aros.py" pace-off all 理由')))  # 擬似パス
-    open(A.PACE_OFF, "w", encoding="utf-8").write(off); A._active_latest = lambda within_s=3600: [{"sid": S2}]
+    open(A.PACE_OFF, "w", encoding="utf-8").write(off); A._active_latest = lambda within_s=3600, where="": [{"sid": S2}]
     st["pace_t"] = 0; lg = []; A._pace_tick(st, lg)
     chk("(q7) 監視が印を外して「続き」の列へ入れ，同じ枠では再び止めない", not os.path.exists(m2) and S2 in st.get("limits", {}) and any("管理の会話の解除" in x for x in lg))
     json.dump({"acct": acct, "until": time.time() + 3600, "pct": 70}, open(os.path.join(sd, "quota_stop.json"), "w")); dn.clear()
@@ -170,7 +178,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     st["limit_scan_t"] = 0; st["resume_t"] -= 121; A._limit_tick(st, []); chk("(t3) 間隔の後に次の 1 本", snt == [S1, S2])
     snt.clear(); res_ = "失敗"; st = {"limits": L_()}; A._limit_tick(st, []); chk("(t4) 失敗は次の会話を待たせない", snt == [S1, S2])
     for k, v in keep_.items(): setattr(A, k, v)
-    os.remove(A.PACE_OFF); A._active_all = _aa; A._active_latest = lambda within_s=3600: [{"sid": S1}]; A.CFG.pop("priority_themes"); A.CFG.pop("home")
+    os.remove(A.PACE_OFF); A._active_all = _aa; A._active_latest = lambda within_s=3600, where="": [{"sid": S1}]; A.CFG.pop("priority_themes"); A.CFG.pop("home")
 
     # (n) 内部エージェントの記録は親の会話に数える
     sv = A._QCACHE.copy(); A._QCACHE.clear()

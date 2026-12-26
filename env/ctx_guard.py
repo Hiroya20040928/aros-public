@@ -1,7 +1,7 @@
 """文脈と交代の門（Claude Code の PreToolUse の hook．1 回の起動で全てを行う．標準ライブラリのみ・常駐しない）．
 自然言語の指示に頼らず，次を道具の呼び出しの前で決定論的に強制する（0.5.0．査読 C01・C02・C03・C10・A03〜A06・A09・A10・X01）．
-- 文脈：道具の前（PreToolUse）に，15 回に 1 回（目安の 8 割を超えたら毎回）記録の末尾から直近の文脈の大きさを測る．目安（rotate_tokens，既定 120,000）を超えたら
-  交代の手順を差し込み，上限（block_tokens，既定 160,000）を超えたら，交代に要る道具（aros.py・引継ぎの書き込み・keep-running の印の削除）
+- 文脈：道具の前（PreToolUse）に毎回，記録の末尾から直近の文脈の大きさを測る．目安（rotate_tokens，既定 180,000）を超えたら
+  交代の手順を差し込み，上限（block_tokens，既定 225,000）を超えたら，交代に要る道具（aros.py・引継ぎの書き込み・keep-running の印の削除）
   以外の呼び出しを拒否する．閾値は ~/.aros/config.json の 1 か所だけで決める（aros.py・perf_audit.py も同じ関数の値を使う）．
 - 交代：aros.py rotate が置いた交代票（~/.aros/rotations/<票>.json）を見て，(1) 交代先の会話は `aros.py takeover <票>` を実行するまで
   読み取り以外を拒否，(2) 受領の後は交代元の会話の作業を拒否（二重の実行を防ぐ）．
@@ -18,7 +18,8 @@ D = os.path.join(STATE, "ctx_guard")
 ROT_D = os.path.join(STATE, "rotations")
 CALL_D = os.path.join(STATE, "calls")
 CFG_P = os.environ.get("AROS_CONFIG") or os.path.join(HOME, ".aros", "config.json")
-DEF_SOFT, DEF_HARD_RATIO = 120000, 4 / 3  # 120k＝200k の窓の 60 %．上限 160k は 200k の窓の自動要約（約 83 %）の手前
+DEF_SOFT, DEF_HARD = 180000, 225000  # 目安は Opus 5.6 の実測 153 組で，復元 5 回と 0 回の両方の費用の中央値が最小の 2 % 以内に収まる最大の点（env/rotate_optimum.py の best，evals/data/rotate_pairs_20261225.json）．上限までの幅 4.5 万は，目安を超えてから引き継ぐまでの伸びの 90 % 点（41,534）以上
+W200 = (130000, 160000)  # 200k の窓（CLAUDE_CODE_DISABLE_1M_CONTEXT）の (目安, 上限)：自動要約（約 83 %）の手前
 WRITE_TOOLS = {"Edit", "Write", "NotebookEdit", "MultiEdit"}
 SHELLS = {"Bash", "PowerShell"}
 READ_TOOLS = {"Read", "Glob", "Grep"}
@@ -28,15 +29,104 @@ AROS_CMD = None
 def _imp():
     global json, re, glob, time, AROS_CMD
     import json, re, glob, time
-    if AROS_CMD is None: AROS_CMD = _Strict(re.compile(r"^\s*(?:cd\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s*&&\s*)?(?:AROS_\w+=\S+\s+)*\"?[\w:/\\. -]*py(?:thon)?[\d.]*(?:\.exe)?\"?\s+(?:-X\s+utf8\s+)?(?:\"[^\"]*aros\.py\"|'[^']*aros\.py'|[^\"'\s]*aros\.py)\s+(?:-p\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s+)?([a-z-]+)"))
+    if AROS_CMD is None: AROS_CMD = _Strict()
 
 
-class _Strict:  # aros.py を直接呼ぶ 1 文だけを認める（連結・置換・別の命令の引数の中の aros.py は認めない．監査 0.5-4）
-    def __init__(self, rx): self.rx = rx
-    def search(self, cmd):
-        rest = cmd.split("&&", 1)[1] if cmd.lstrip().startswith("cd ") and "&&" in cmd else cmd
-        if any(ch in rest for ch in ";|`\n") or "$(" in rest or "&&" in rest or ">" in rest: return None
-        return self.rx.search(cmd)
+class _Strict:  # aros.py を直接呼ぶ 1 文だけを認める（前の cd は可．連結・置換・別の命令の引数の中の aros.py は認めない．監査 0.5-4）
+    def search(self, cmd, tool=None):
+        ps = _parts(cmd, tool); hit = [m for k, m in ps or [] if k == "aros"]
+        return hit[0] if len(hit) == 1 and all(k in ("aros", "cd") for k, _ in ps) else None
+
+
+def _split(c, esc):
+    """引用の外の ;・&&・改行（復帰文字だけも）で文に分け，[(原文, 引用を Q に替えた文)] を返す．読み方が決まらない形（閉じない引用，二重引用符の中の置換，\\"・$"・@" で始まる引用）は None．
+    esc：二重引用符の中の \\" を続きと読む（bash）か，終わりと読む（PowerShell）か"""
+    out, a, b, i = [], [], [], 0
+    while i < len(c):
+        ch = c[i]
+        if ch in "\"'":
+            if i and c[i - 1] in "\\$@": return None
+            j = i + 1
+            while j < len(c) and c[j] != ch: j += 2 if ch == '"' and esc and c[j] == "\\" else 1
+            if j >= len(c) or ch == '"' and ("`" in c[i:j] or "$(" in c[i:j]): return None
+            a.append(c[i:j + 1]); b.append("Q"); i = j + 1; continue
+        w = 2 if c[i:i + 2] == "&&" else 1 if ch in ";\n\r" else 0  # PowerShell は復帰文字だけでも改行と読む
+        if w: out.append(("".join(a), "".join(b))); a, b = [], []; i += w; continue
+        a.append(ch); b.append(ch); i += 1
+    return out + [("".join(a), "".join(b))]
+
+
+_ARG = r"""(?:"[^"]*"|'[^']*'|[^\s"']+)"""
+_TAIL = (r"""(?<!\s)(?:\s*(?:2>&1|2?>\s*(?:/dev/null|\$null)|\|\s*(?:tail|head|Select-Object)(?:\s+-\w*)?(?:\s+\d+)?|\|\s*Out-(?:Null|String|Host)"""
+         r"""|\|\s*grep\s+-c\s+(?:"[^"]*"|'[^']*'|[\w-]+)))+\s*$""")  # 表示を減らす・捨てるだけの後置き
+_AROS = (r"""(?:&\s+)?(?:timeout\s+\d+\s+)?(?:AROS_\w+=\S+\s+)*(?:"(?:[^"]*[/\\])?py(?:thon)?[\d.]*(?:\.exe)?"|(?:[^\s"']*[/\\])?py(?:thon)?[\d.]*(?:\.exe)?)\s+(?:-X\s+utf8\s+)?"""
+         r"""(?:"(?:[^"]*[/\\])?aros\.py"|'(?:[^']*[/\\])?aros\.py'|(?:[^"'\s]*[/\\])?aros\.py)\s+(?:-p\s+%s\s+)?([a-z-]+)(?=\s|$)""" % _ARG)
+
+
+def _joined(cmd, tool):
+    """Bash の行継続（奇数個の \\ と改行）を取り除く．シェルと同じく何も挟まない（監査 32-1：空白に替えると，"$\\<改行>(…)" の置換を見落として許可した）．PowerShell では改行が文を終える"""
+    return re.sub(r"(?<!\\)((?:\\\\)*)\\\n", r"\1", cmd) if tool == "Bash" else cmd
+
+
+def _parts(cmd, tool=None):
+    """命令が aros.py の呼び出し・cd・表示だけの文・続行の印（keep-running）の操作だけでできていれば [(種類, 一致)]，他の命令を含むか読み方が決まらなければ None．
+    （12/25 の計測：門の拒否 1,398 件の多くは，受領に「印を置く」・| tail，印の削除に「; Test-Path」を続けただけの命令だった）"""
+    _imp()
+    cmd = _joined(cmd, tool)  # 行継続だけは続きと読む（記録 1,324 件中 15 件が使う）
+    if re.search("[\u2018-\u201f]", cmd) and re.search(r"[;|`\n>&(]", cmd): return None  # PowerShell は曲がった引用符も引用符と読む
+    res = []
+    for esc in ((True,) if tool == "Bash" else (False,) if tool == "PowerShell" else (True, False) if '\\"' in cmd else (True,)):  # 道具が分かればそのシェルの読みだけで決める（監査 30-2：引用の中の \\" を含む Bash の handoff・issue を拒否していた）
+        ss = _split(cmd, esc); out = []
+        if ss is None: return None
+        for a, b in ss:
+            a, b = re.sub(_TAIL, "", a).strip(), re.sub(_TAIL, "", b.replace("Q", '"Q"')).strip()
+            if not a: continue
+            if any(ch in re.sub(r"^&\s+", "", b) for ch in "|`><&(){}") or re.search(r"(?:^|\s)#", b): return None
+            m = re.match(_AROS, a); k = "aros" if m else None
+            if not m:
+                m = re.match(rf"(?:cd|Set-Location)\s+{_ARG}$", a); k = "cd" if m else None
+            if not m:
+                m = re.match(r"(?:echo|Write-Output)\s|(?:date|Get-Date)$", a); k = "show" if m else None
+            if not m: k = _keep_op(a)
+            if not k: return None
+            out.append((k, m))
+        res.append(out)
+    return res[0] if [k + (m.group(1) if k == "aros" else "") for k, m in res[0]] == [k + (m.group(1) if k == "aros" else "") for k, m in res[-1]] else None
+
+
+def _is_val(prev, x):
+    """x が引数名 prev（小文字）の値の語か．PowerShell は引数名を一意に決まる所まで略せる（-ErrorA・-It）ので前方一致で見る（監査 31-5）"""
+    x = x.lower()
+    if x in ("silentlycontinue", "stop", "continue", "ignore"):
+        return prev in ("-ea", "-wa", "-infa") or any(prev.startswith(n[:-5]) and n.startswith(prev) for n in ("-erroraction", "-warningaction", "-informationaction"))
+    return x in ("file", "directory") and (prev == "-type" or prev.startswith("-it") and "-itemtype".startswith(prev))
+
+
+def _keep_op(a):
+    """続行の印だけを相手にする文の種類：keep-rm（外す）・keep-set（置く）・show（見る）．印でないパスが 1 つでもあれば None"""
+    m = re.match(r"(rm|del|Remove-Item|touch|mkdir|New-Item|Test-Path|ls)\s+(.*)$", a, re.S)
+    if not m: return None
+    ps = []; prev = ""
+    for x in re.findall(_ARG, m.group(2)):
+        opt = re.match(r"-[\w-]+(?::\$(?:true|false))?$", x)
+        if not opt and not _is_val(prev, x): ps.append(x.strip("\"'"))  # 値の語は対応する引数名の直後だけ読み飛ばす（監査 30-7：rm -r Directory keep-running が印だけの削除として通った）
+        prev = x.lower() if opt else ""
+    v = m.group(1); f = r"(?:keep_running[/\\][\w-][\w.-]*|(?:^|[/\\])keep-running)$"; d = r"keep_running[/\\]?$"
+    if not ps or any(re.search(r"[,*?\[\]$]", p) for p in ps): return None  # 変数は中身が分からない（旧版と同じく認めない）
+    if v in ("rm", "del", "Remove-Item"): return "keep-rm" if all(re.search(f, p) for p in ps) else None
+    if not all(re.search(f, p) or re.search(d, p) for p in ps): return None
+    return "show" if v in ("Test-Path", "ls") else "keep-set"
+
+
+def only_sh(tool, inp, *ok):
+    """シェルの命令が only に合うか"""
+    return tool in SHELLS and only(str(inp.get("command") or ""), *ok, tool=tool)
+
+
+def only(cmd, *ok, tool=None):
+    """命令が aros.py の ok の命令（空なら全て）と，続行の印の操作（ok に keep-rm・keep-set があるか空のとき）だけなら True"""
+    ks = {m.group(1) if k == "aros" else k for k, m in _parts(cmd, tool) or [] if k not in ("cd", "show")}
+    return bool(ks) and (not ok or ks <= set(ok))
 
 
 def cfg():
@@ -45,24 +135,51 @@ def cfg():
     except Exception: return {}
 
 
-def limits(C=None):
-    """(目安, 上限)．全ての部品がこの値を使う（査読 C03）"""
-    C = cfg() if C is None else C
-    soft = int(os.environ.get("AROS_ROTATE_TOKENS") or C.get("rotate_tokens") or DEF_SOFT)
-    hard = int(os.environ.get("AROS_BLOCK_TOKENS") or C.get("block_tokens") or round(soft * DEF_HARD_RATIO))
+def defs():
+    """(目安, 上限) の既定．100 万の窓が標準のモデルは 40 万の手前で自動要約するので 18 万・22.5 万，200k の窓に戻した環境では従来の 13 万・16 万"""
+    return W200 if str(os.environ.get("CLAUDE_CODE_DISABLE_1M_CONTEXT") or "").strip().lower() in ("1", "true", "yes", "on") else (DEF_SOFT, DEF_HARD)
+
+
+def hard_of(soft):  # 上限の既定：目安が 16 万未満なら 4/3 倍で 16 万まで（200k の窓を守る）．16 万以上は 1.25 倍（18 万 → 22.5 万．16 万の所の段差は残す）
+    return min(round(soft * 4 / 3), W200[1]) if soft < W200[1] else round(soft * 1.25)
+
+
+def first_num(default, bad, **vs):
+    """vs のうち最初の 1 以上の有限の数（aros.py の _first_num(…, 1, …) と同じ値）．真偽と，数でない値・1 未満の値は飛ばし，名と値を bad に足す：例外にすると，交代の催促と上限の拒否が全ての会話で止まる（監査 audit24-4）"""
+    for k, v in vs.items():
+        if not v: continue
+        try: x = float("nan") if isinstance(v, bool) else float(v)
+        except (TypeError, ValueError, OverflowError): x = float("nan")
+        if 1 <= x < float("inf"): return x
+        bad.append(f"{k}={str(v)[:40]!r}")
+    return default
+
+
+def limits(C=None, bad=None):
+    """(目安, 上限)．全ての部品がこの値を使う（査読 C03）．bad：数でない設定を足す一覧"""
+    C = cfg() if C is None else C; bad = [] if bad is None else bad
+    soft = int(first_num(defs()[0], bad, AROS_ROTATE_TOKENS=os.environ.get("AROS_ROTATE_TOKENS"), rotate_tokens=C.get("rotate_tokens")))
+    hard = int(first_num(hard_of(soft), bad, AROS_BLOCK_TOKENS=os.environ.get("AROS_BLOCK_TOKENS"), block_tokens=C.get("block_tokens")))
+    if hard <= soft and not first_num(0, [], a=os.environ.get("AROS_ROTATE_TOKENS"), b=C.get("rotate_tokens")): soft = max(1, round(hard * 0.8))  # 上限だけを下げた設定：目安も下げる（監査 30-3：目安と上限が同じ値になり，交代の準備の余地が消えた）
     return soft, max(hard, soft)
 
 
+SPANS = (262144, 4194304, 33554432)  # 記録の末尾を読む幅：長い 1 行（大きな出力）が末尾にあって応答が見つからない時だけ広げる（チャットの査読 A16-H06）
+
+
 def ctx_of(tp):
-    _imp()
-    with open(tp, "rb") as f:
-        f.seek(max(0, os.path.getsize(tp) - 262144)); lines = f.read().decode("utf-8", "replace").splitlines()
-    for line in reversed(lines):
-        if '"usage"' not in line: continue
-        try: o = json.loads(line)
-        except Exception: continue
-        u = (o.get("message") or {}).get("usage") if o.get("type") == "assistant" and not o.get("isSidechain") else None
-        if u: return (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
+    """記録の末尾から直近の主管の応答の文脈の大きさ（json で読む側．門の速い経路は ctx_fast）"""
+    _imp(); size = os.path.getsize(tp)
+    for span in SPANS:
+        with open(tp, "rb") as f: f.seek(max(0, size - span)); lines = f.read().split(b"\n")  # splitlines は本文の中の U+2028 などでも切る
+        for line in reversed(lines[1:] if size > span else lines):
+            if b'"usage"' not in line: continue
+            try: o = json.loads(line.decode("utf-8", "replace"))
+            except Exception: continue
+            u = (o.get("message") or {}).get("usage") if isinstance(o, dict) and o.get("type") == "assistant" and not o.get("isSidechain") else None
+            v = sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")) if u else 0
+            if v: return v  # 0 は API の誤りの代わりに置かれた応答：文脈の大きさではない（12/24 実測：直近の会話 25 本のうち 7 本が 0 を返した）
+        if span >= size: return None
     return None
 
 
@@ -106,11 +223,12 @@ def work_theme(j):
     return theme_of(j.get("cwd"))
 
 
-def note_theme(j, cmd):
+def note_theme(j, cmd, tool=None):
     """aros.py を直接呼んだ命令なら，そのスクリプトのテーマを会話の作業テーマとして記録する"""
     try:
         _imp()
-        if not AROS_CMD.search(cmd): return
+        cmd = _joined(cmd, tool)  # 判定と同じ読みで場所も探す（監査 32-3：スクリプトのパスより前の行継続で記録しなかった）
+        if not AROS_CMD.search(cmd, tool): return  # 道具の読みで判定する（監査 31-6：引用の中の \\" を含む Bash の handoff で記録が更新されなかった）
         m = re.search(r'(?:^|&&)\s*(?:AROS_\w+=\S+\s+)*"?[\w:/\\. -]*py(?:thon)?[\d.]*(?:\.exe)?"?\s+(?:-X\s+utf8\s+)?(?:"([^"]*aros\.py)"|(\S*aros\.py))(?=\s|$)', cmd.split("&&")[-1] if cmd.lstrip().startswith("cd ") else cmd)
         if not m: return
         p = os.path.expandvars(os.path.expanduser(m.group(1) or m.group(2)))
@@ -143,10 +261,23 @@ def advice(j, ctx=None):
             f"ユーザーに頼まず，今の小さな区切りで自分で交代する：{how_to_rotate(work_theme(j))}．{hard:,} を超えると交代に要る道具以外は拒否される．")
 
 
-def enforce_mode(th, C):
-    e = C.get("ctx_enforce") or {}
-    if isinstance(e, str): return e
-    return e.get("themes", "block") if th else e.get("other", "warn")
+def enforce_modes(C, bad=None):
+    """(テーマ内の強制, テーマ外の強制)．block・warn・off 以外の値は既定に替え，名と値を bad に足す（監査 audit25：誤字の値は拒否も警告もしない門になり，写しも毎回作り直された）"""
+    e = C.get("ctx_enforce"); bad = [] if bad is None else bad
+    if e and not isinstance(e, (str, dict)): bad.append(f"ctx_enforce={str(e)[:40]!r}")
+    if not e or not isinstance(e, (str, dict)): e = {}
+    out = []
+    for k, dflt in (("themes", "block"), ("other", "warn")):
+        v = e if isinstance(e, str) else e.get(k, dflt)
+        if not (isinstance(v, str) and v in ("block", "warn", "off")):
+            m = f"ctx_enforce{'' if isinstance(e, str) else '.' + k}={str(v)[:40]!r}"
+            if m not in bad: bad.append(m)
+            v = dflt
+        out.append(v)
+    return out[0], out[1]
+
+
+def enforce_mode(th, C): return enforce_modes(C)[0 if th else 1]
 
 
 def rotations():
@@ -197,24 +328,37 @@ def tag_in(tp, tag):
     except OSError: return False
 
 
-def keep_rm(cmd):  # keep-running の印を外す命令だけ（他の命令を連結していないもの）
-    _imp()
-    return bool(re.search(r"keep[-_]running", cmd)) and bool(re.match(r"^\s*(rm|del|Remove-Item)\b", cmd)) and not re.search(r"[;&|`$]", cmd)
-
-
 def allowed_when_blocked(tool, inp, takeover_only=False):
     _imp()
     cmd = str(inp.get("command") or "")
     if tool in SHELLS:
-        m = AROS_CMD.search(cmd)
-        if takeover_only: return bool(m and m.group(1) == "takeover")
-        return bool(m) or keep_rm(cmd)
+        return only_sh(tool, inp, "takeover", "issue", "keep-rm", "keep-set") if takeover_only else only_sh(tool, inp)  # 受領できない時の届け出を止めない
     if takeover_only: return tool in READ_TOOLS
     if tool in WRITE_TOOLS: return bool(re.search(r"handoff|HANDOFF|引継", str(inp.get("file_path") or "")))
-    return tool in ("ExitPlanMode",)
+    return tool in ("ExitPlanMode", "TaskStop")  # 交代の前に自分の背景の処理を止めるのは後片付け
+
+
+_RAW = b""
+
+
+def log_deny(msg):
+    """拒否を 1 行ずつ残す（強すぎる制限を数で見つける．12/25）．命令・パスの中身は書かず，道具の名前と命令の形だけ．1 MB で 1 世代だけ残して替える"""
+    try:
+        if not _RAW: return
+        _imp(); j = json.loads(_RAW.decode("utf-8", "replace")); c = str((j.get("tool_input") or {}).get("command") or ""); p = os.path.join(D, "deny.jsonl")
+        m = re.match(r"\[AROS\s*([^\]]*)\]\s*(.{0,24})", msg, re.S); v = re.search(r"aros\.py[\"']?\s+(?:-p\s+\S+\s+)?([a-z-]+)", c)
+        os.makedirs(D, exist_ok=True)
+        try:
+            if os.path.getsize(p) > 1_000_000: os.replace(p, p[:-6] + ".1.jsonl")
+        except OSError: pass
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "sid": sid_of(j), "agent": bool(j.get("agent_id")), "kind": (m.group(1) or m.group(2)) if m else msg[:24], "tool": j.get("tool_name"),
+                                "aros": v.group(1) if v else None, "form": "".join(x for x in ("&&", ";", "|", ">", "\n", "$") if x in c)}, ensure_ascii=False) + "\n")
+    except Exception: pass
 
 
 def deny(msg):
+    log_deny(msg)
     if _PACE: msg = msg + "\n" + _PACE.pop()
     sys.stdout.flush(); sys.stdout.buffer.write((json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": msg}}, ensure_ascii=False) + "\n").encode("utf-8")); sys.stdout.buffer.flush()
 
@@ -268,28 +412,62 @@ def num_after(line, key):
 
 
 def ctx_fast(tp):  # 記録の末尾から直近の主管の応答の文脈の大きさ（json を使わない）
-    try:
-        with open(tp, "rb") as f:
-            f.seek(max(0, os.path.getsize(tp) - 262144)); lines = f.read().split(b"\n")
+    try: size = os.path.getsize(tp)
     except OSError: return None
-    for line in reversed(lines):
-        if b'"usage"' not in line or b'"assistant"' not in line or b'"isSidechain":true' in line: continue
-        u = line[line.find(b'"usage"'):]
-        return num_after(u, b'"input_tokens":') + num_after(u, b'"cache_read_input_tokens":') + num_after(u, b'"cache_creation_input_tokens":')
+    for span in SPANS:
+        try:
+            with open(tp, "rb") as f: f.seek(max(0, size - span)); lines = f.read().split(b"\n")
+        except OSError: return None
+        for line in reversed(lines[1:] if size > span else lines):  # 途中から読んだ最初の行は欠けている
+            if b'"type":"assistant"' not in line or b'"isSidechain":true' in line: continue  # 文字列の中の引用符は \\" と書かれるので，行の構造としての型だけに当たる
+            k = line.rfind(b'"usage":{')
+            if k < 0: continue
+            u = line[k:]; v = num_after(u, b'"input_tokens":') + num_after(u, b'"cache_read_input_tokens":') + num_after(u, b'"cache_creation_input_tokens":')
+            if v: return v  # 0 は API の誤りの代わりに置かれた応答：文脈の大きさではない
+        if span >= size: return None
     return None
 
 
 def sid_b(s): return "".join(ch for ch in str(s or "x") if ch.isalnum() or ch == "-")[:80]
 
 
-def limits_cached():  # (目安, 上限, テーマ内の強制, テーマ外の強制)．設定の時刻が変わったときだけ json で読み直す
-    try: mt = str(int(os.path.getmtime(CFG_P)))
+def limits_cached():  # (目安, 上限, テーマ内の強制, テーマ外の強制)．鍵（既定値・環境変数・設定の時刻と大きさ）が変わったときだけ json で読み直す
+    # 鍵は門の時刻でなく既定値そのもの：同じ秒の更新を見落とさず，同じ既定の写しが複数あっても無効化し合わない（監査 694be1d の 4）
+    try: s = os.stat(CFG_P); mt = f"{s.st_mtime_ns}-{s.st_size}"
     except OSError: mt = "0"
-    x = rd(os.path.join(D, "limits.txt")).split()
-    if len(x) == 5 and x[4].decode() == mt: return int(x[0]), int(x[1]), x[2].decode(), x[3].decode()
-    C = cfg(); soft, hard = limits(C); e = C.get("ctx_enforce") or {}
-    mt_, mo_ = (e, e) if isinstance(e, str) else (e.get("themes", "block"), e.get("other", "warn"))
-    wr(os.path.join(D, "limits.txt"), f"{soft} {hard} {mt_} {mo_} {mt}".encode()); return soft, hard, mt_, mo_
+    # 鍵の版 k2 と設定のパス：同じ大きさ・時刻の別の設定（AROS_CONFIG の切り替え）で古い写しを返さない（監査 t27b の 1）
+    # 空白を消すと「a b」と「ab」が同じ鍵になるので，可逆の符号（% → %25，空白類 → %XX）で写しの 1 語に収める（監査 t27c の 2）
+    # 符号は UTF-8 の各バイトを %XX にする（ord の %02X では U+2000 が「%2000」となり，空白＋「00」と衝突する．監査 t27d の中 1）
+    enc = lambda v: "".join("".join("%%%02X" % b for b in ch.encode("utf-8")) if ch == "%" or ch.isspace() else ch for ch in str(v))
+    # 既定・設定が同じでも limits() の計算を変えたら，この版を上げる（監査 31-1：上げなかったので，旧版の写しが残る PC に直しが届かなかった）
+    key = "|".join(enc(v) for v in ["k7", os.path.abspath(CFG_P), *defs(), os.environ.get("AROS_ROTATE_TOKENS") or "", os.environ.get("AROS_BLOCK_TOKENS") or "", mt])
+    lp = os.path.join(D, "limits.txt")
+    try:
+        a, b, m1, m2, k = rd(lp, b"").decode("utf-8").split()
+        if k == key and 0 < int(a) <= int(b) and {m1, m2} <= {"block", "warn", "off"}: return int(a), int(b), m1, m2
+    except ValueError: pass  # 壊れた写し・旧い形は計算し直す（UnicodeDecodeError を含む）
+    C = cfg(); bad = []; soft, hard = limits(C, bad); mt_, mo_ = enforce_modes(C, bad)
+    t = lp + f".{os.getpid()}.tmp"
+    try:
+        wr(t, f"{soft} {hard} {mt_} {mo_} {key}".encode()); os.replace(t, lp)  # 途中の内容を他の門に読ませない
+        if bad:  # 設定が変わった時に 1 回だけ残す（毎回ここへは来ない）．次の呼び出しで会話に知らせる
+            with open(os.path.join(D, "errors.log"), "a", encoding="utf-8") as f: f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {BAD_SET}：{', '.join(bad)}\n")
+    except OSError:  # 読み手が開いている間の置き換えの拒否：写しは速さのためだけなので，次の呼び出しに任せる
+        try: os.remove(t)
+        except OSError: pass
+    return soft, hard, mt_, mo_
+
+
+BAD_SET = "設定の値の誤りを飛ばして既定を使う"
+
+
+def err_msg(sid):
+    """前回の知らせより後の失敗の記録から，知らせる文を作る．設定の値の誤りだけなら強制は既定の値で効いているので，門の失敗と書かない"""
+    _imp(); p = os.path.join(D, "errors.log"); e = os.path.join(D, sid + ".err")
+    since = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(os.path.getmtime(e) if os.path.exists(e) else time.time() - 600))
+    new = [x for x in rd(p, b"").decode("utf-8", "replace").splitlines()[-200:] if x[:19] >= since]
+    if new and all(BAD_SET in x for x in new): return f"[AROS 警告] 設定の値の誤り（{new[-1][20:][:300]}）．既定の値で強制は効いている．~/.aros/config.json か環境変数の値を直す．"
+    return f"[AROS 警告] 文脈と交代の門が失敗した（{p} の末尾を見て直す．失敗の間は強制が効かない）．"
 
 
 def err_new(sid):  # 門の失敗の記録が，この会話に最後に知らせた後に増えたか
@@ -307,7 +485,8 @@ def fast(raw):
         try:
             if os.listdir(ROT_D): return False
         except OSError: pass
-        return True
+        th = theme_of(field(raw, b"cwd"))
+        return not (th and b'"paused"' in rd(os.path.join(th, ".aros", "project.json"), b""))  # 停止中のテーマでは内部エージェントの書き込みも遅い経路で拒否する（チャットの査読 A16-H04）
     try:
         if os.listdir(ROT_D): return False
     except OSError: pass
@@ -317,13 +496,20 @@ def fast(raw):
     soft, hard, mt_, mo_ = limits_cached()
     np = os.path.join(D, sid + ".n"); n = int(rd(np, b"0") or 0) + 1; wr(np, str(n).encode())  # 回数（時刻は生存の記録）
     cp = os.path.join(D, sid + ".ctx"); ctx = int(rd(cp, b"0") or 0)
-    if n % 15 == 1 or ctx >= 0.8 * soft:
-        tp = field(raw, b"transcript_path")
-        if tp and "/subagents/" not in tp.replace("\\", "/"):
-            c2 = ctx_fast(tp)
-            if c2: ctx = c2; wr(cp, str(ctx).encode())
+    tp = field(raw, b"transcript_path")  # 毎回測る（1 回 0.8 ms）：15 回に 1 回では，大きな読み込みが続くと目安を 2.8 万超えてから初めて知らせた（12/25 実測 158,217）
+    if tp and "/subagents/" not in tp.replace("\\", "/"):
+        c2 = ctx_fast(tp)
+        if c2 and c2 != ctx: ctx = c2; wr(cp, str(ctx).encode())
     if ctx >= soft: return False  # 警告・拒否は遅い経路
     return True
+
+
+def paused_why(th, tool, inp, mode):
+    """停止中のテーマで拒否する道具なら理由，通すなら None（主管と内部エージェントで同じ判定を使う．チャットの査読 A16-H04）"""
+    if not th or tool in READ_TOOLS or mode != "block": return None
+    pj = jl(os.path.join(th, ".aros", "project.json"), {}) or {}
+    if pj.get("state") != "paused" or only_sh(tool, inp): return None
+    return f"[AROS] テーマは停止中（{pj.get('paused_why', '')}）．ユーザーが再開を指示するまで書き込み・実行をしない（再開は aros.py resume）．"
 
 
 def pre(j):
@@ -332,38 +518,36 @@ def pre(j):
     th = theme_of(j.get("cwd")); C = cfg(); mode = enforce_mode(th, C)
     if tool in SHELLS and "aros.py" in str(inp.get("command") or ""):  # 呼び出し元の記録（aros.py が所有者の照合に使う）
         js(os.path.join(CALL_D, sid + ".json"), {"sid": sid, "cmd": str(inp.get("command"))[:65536], "t": time.time(), "cwd": j.get("cwd")})
-        note_theme(j, str(inp.get("command")))
+        note_theme(j, str(inp.get("command")), tool)
     if j.get("agent_id"):  # 内部エージェント：交代元の会話のものなら止める（監査 V06-03）．それ以外は主管の交代で止めない
         wr(os.path.join(D, sid + ".alive"), b"1")
         for p, r in rotations():
             if r.get("from") == sid and r.get("status") == "accepted": return deny(f"[AROS] 主管の会話は交代票 {r['tag']} で移った．内部エージェントも道具を使わない．")
-        return
+        w = None if tool in ("SubagentHandback", "StructuredOutput") else paused_why(th, tool, inp, mode)  # 停止の時に動いていた内部エージェントの報告は通す（監査 fix18-5）
+        return deny(w) if w else None
     st = jl(os.path.join(D, sid + ".json"), {}) or {}
     for p, r in rotations():  # 交代票
         if r.get("from") == sid and r.get("status") == "accepted":
-            cmd = str(inp.get("command") or ""); m = AROS_CMD.search(cmd)
-            ok = tool in SHELLS and ((m and m.group(1) in ("status", "now", "check", "report", "list")) or keep_rm(cmd))
+            ok = tool == "TaskStop" or only_sh(tool, inp, "status", "now", "check", "report", "list", "issue", "keep-rm")
             if not ok:
-                return deny(f"[AROS] この会話の作業は交代票 {r['tag']} で新しい会話へ移った（{time.strftime('%H:%M', time.localtime(r.get('accepted_t', r['t'])))}）．二重の実行を防ぐため，この会話では道具を使わない．keep-running の印の削除だけは通す．")
+                return deny(f"[AROS] この会話の作業は交代票 {r['tag']} で新しい会話へ移った（{time.strftime('%H:%M', time.localtime(r.get('accepted_t', r['t'])))}）．二重の実行を防ぐため，この会話では道具を使わない（続行の印は受領の処理が扱う）．一行で報告して応答を終える．続行の印の削除・背景の処理の停止・不具合の届け出（aros.py issue）だけは通す．")
         elif r.get("status") == "pending" and r.get("from") != sid and r["tag"] not in st.get("not_tags", []):
             tp = j.get("transcript_path") or ""
             if tag_in(tp, r["tag"]):
                 if allowed_when_blocked(tool, inp, takeover_only=True): return
-                return deny(f"[AROS] この会話は交代票 {r['tag']} の交代先．最初に `python -X utf8 \"{(r.get('aros') or 'aros.py')}\" takeover {r['tag']}` を実行して引継ぎを受領する（受領まで読み取り以外は拒否．パイプ・リダイレクト・; を付けない 1 文だけが通る）．")
+                return deny(f"[AROS] この会話は交代票 {r['tag']} の交代先．最初に `python -X utf8 \"{(r.get('aros') or 'aros.py')}\" takeover {r['tag']}` を実行して引継ぎを受領する（受領まで読み取り以外は拒否．続行の印は受領の処理が移す．置く必要があれば受領の出力が告げる．別の命令をつながない）．")
             st.setdefault("not_tags", []).append(r["tag"]); js(os.path.join(D, sid + ".json"), st)
-    if th and tool not in READ_TOOLS:  # 停止中のテーマ
-        pj = jl(os.path.join(th, ".aros", "project.json"), {}) or {}
-        if pj.get("state") == "paused" and mode == "block" and not (tool in SHELLS and AROS_CMD.search(str(inp.get("command") or ""))):
-            return deny(f"[AROS] テーマは停止中（{pj.get('paused_why', '')}）．ユーザーが再開を指示するまで書き込み・実行をしない（再開は aros.py resume）．")
+    w = paused_why(th, tool, inp, mode)
+    if w: return deny(w)
     soft, hard = limits(C)
     np = os.path.join(D, sid + ".n"); n = int(rd(np, b"0") or 0) + 1; wr(np, str(n).encode())
     cp = os.path.join(D, sid + ".ctx"); ctx = int(rd(cp, b"0") or 0); tp = j.get("transcript_path") or ""
-    if (n % 15 == 1 or ctx >= 0.8 * soft) and tp and "/subagents/" not in tp.replace("\\", "/"):
+    if tp and "/subagents/" not in tp.replace("\\", "/"):
         c2 = ctx_fast(tp)
         if c2: ctx = c2; wr(cp, str(ctx).encode())
     if ctx >= hard and mode == "block" and not allowed_when_blocked(tool, inp):
         rsv = [r for p, r in rotations() if r.get("from") == sid and r.get("status") == "reserved"]
-        if rsv:  # 票 16：切断中の交代の予約がある会話は，予約の成立まで上限の拒否を猶予する（上限の 1.125 倍＝既定 180k まで．超えたら交代の道具と引継ぎの書き込みだけ）
+        if rsv:  # 票 16：切断中の交代の予約がある会話は，予約の成立まで上限の拒否を猶予する（上限の 1.125 倍まで．超えたら交代の道具と引継ぎの書き込みだけ）
             if ctx < hard * 1.125:
                 if n - int(st.get("reserved_n", -99)) >= 5:
                     st["reserved_n"] = n; js(os.path.join(D, sid + ".json"), st)
@@ -383,7 +567,7 @@ def pre(j):
         m = advice(j, ctx)
         if m: msgs.append(m); st["warned_n"] = n; js(os.path.join(D, sid + ".json"), st)
     if err_new(sid):
-        msgs.append(f"[AROS 警告] 文脈と交代の門が失敗した（{os.path.join(D, 'errors.log')} の末尾を見て直す．失敗の間は強制が効かない）．"); wr(os.path.join(D, sid + ".err"), b"")
+        msgs.append(err_msg(sid)); wr(os.path.join(D, sid + ".err"), b"")
     if msgs: emit("PreToolUse", " ".join(msgs))
 
 
@@ -492,7 +676,14 @@ def _acct_other(acct):
     except Exception: return False
 
 
+STOP_OK = ("handoff", "status", "now", "takeover", "issue", "pace-off", "keep-rm", "keep-set")  # 使用率の停止・配分の一時停止の間も通す命令
 PACE_GRACE_S = 900  # 一時停止の印から区切りの引継ぎを書くまでの猶予．過ぎたら引継ぎの他を拒否する
+
+
+ISSUE_HOW = "AROS の不具合は aros.py issue '<一重引用符で囲んだ文>' で届け出られる（停止中も通る）．"
+
+
+def _handback(j): return bool(j.get("agent_id")) and j.get("tool_name") in ("SubagentHandback", "StructuredOutput")  # 内部エージェントの出来上がった報告：捨てると作り直しで使用量が増える（12/25：監査 2 件の報告が届かなかった）
 
 
 def pace_block(raw):
@@ -503,6 +694,7 @@ def pace_block(raw):
     if b"PreToolUse" not in raw or not os.path.isdir(os.path.join(STATE, "pace_pause")): return False
     _imp(); j = json.loads(raw.decode("utf-8", "replace") or "{}")
     if j.get("hook_event_name") != "PreToolUse": return False
+    if _handback(j): return False
     sid = str(j.get("session_id") or "").lower()
     if not re.fullmatch(r"[0-9a-f-]{36}", sid): return False
     p = os.path.join(STATE, "pace_pause", sid + ".json")
@@ -512,28 +704,28 @@ def pace_block(raw):
     tn = time.time()
     if tn >= m["until"] or _acct_other(m["acct"]): return False
     tool, inp = j.get("tool_name") or "", j.get("tool_input") or {}
-    cmd = str(inp.get("command") or ""); a = AROS_CMD.search(cmd)
-    if tool in SHELLS and ((a and a.group(1) in ("handoff", "status", "now", "takeover", "issue", "pace-off")) or keep_rm(cmd)): return False  # pace-off の権限は aros.py が確かめる（本体のフォルダの会話だけ）
+    if only_sh(tool, inp, *STOP_OK): return False  # pace-off の権限は aros.py が確かめる（本体のフォルダの会話だけ）
     ex = jl(os.path.join(STATE, "pace_off.json"), {}); ex = ex.get(sid) if isinstance(ex, dict) else None
     if isinstance(ex, dict) and num(ex.get("until")) and tn < ex["until"]: return False  # 管理の会話が理由を記録して解除した
     hp = os.path.join(str(m.get("cwd") or j.get("cwd") or ""), "management", "HANDOFF.md")
     try: done = os.path.getmtime(hp) > m["t"]
     except OSError: done = False
-    until = time.strftime("%H:%M", time.localtime(m["until"]))
-    how = ("aros.py handoff で済み・未解決・次の一手・判断を書き，keep-running の印を外して" if os.path.exists(hp)
+    until = time.strftime("%H:%M", time.localtime(m["until"])); ag = re.sub(r"[^\w-]", "", str(j.get("agent_id") or ""))[:80]
+    how = "ここまでの結果と残りを最後の報告にまとめて" if ag else ("aros.py handoff で済み・未解決・次の一手・判断を書き，keep-running の印を外して" if os.path.exists(hp)
            else "今の状態と次の一手を応答に短くまとめ，keep-running の印を外して")
     if done or tn - m["t"] > PACE_GRACE_S:
+        if ag: deny(f"[AROS 5 時間枠の配分] 呼び出し元の会話は解除（{until}）まで一時停止中．内部エージェントは道具を使わず，ここまでの結果と残りを報告して終える（報告は通る）．"); return True
         deny(f"[AROS 5 時間枠の配分] この会話は解除（{until}）まで一時停止中．"
-             + ("引継ぎは書けている．" if done else f"猶予を過ぎたので，{how}止まる．") + f"{until} の後に常駐の監視が「続き」を送る．その旨をユーザーに一行で伝えて止まる．")
+             + ("引継ぎは書けている．" if done else f"猶予を過ぎたので，{how}止まる．") + f"{until} の後に常駐の監視が「続き」を送る．" + ISSUE_HOW + "その旨をユーザーに一行で伝えて止まる．")
         return True
-    told = p[:-5] + ".told"
+    told = p[:-5] + (f".{ag}" if ag else "") + ".told"  # 内部エージェントごとに知らせる（主管への知らせを消費しない）
     try:
         if tn - os.path.getmtime(told) < 180: return False
     except OSError: pass
     try: open(told, "w").close()
     except OSError: pass
     _PACE.append(f"[AROS 5 時間枠の配分] 5 時間枠を解除（{until}）の直前まで使い切るため，常駐の監視がこの会話を一時停止の対象にした（見込み {m.get('proj', '?')}%＞目標 {m.get('target', '?')}%）．"
-         f"今の作業を小さな区切りまで進め（{int((PACE_GRACE_S - (tn - m['t'])) / 60)} 分以内），{how}止まる．{until} の後に常駐の監視が「続き」を送る．")
+         f"今の作業を小さな区切りまで進め（{int((PACE_GRACE_S - (tn - m['t'])) / 60)} 分以内），{how}" + ("終える．" if ag else f"止まる．{until} の後に常駐の監視が「続き」を送る．"))
     return False
 
 
@@ -552,12 +744,12 @@ def quota_block(raw):
     if num(q.get("until")) and time.time() >= q["until"]: return False  # 期限切れ：監視が外すまでの間は通す
     if isinstance(q.get("acct"), str) and _acct_other(q["acct"]): return False  # 別のアカウントへ替わった後の古い印は通す（監視が止まっていても新しいアカウントを止めない．監査 bef3463-3）
     j = json.loads(raw.decode("utf-8", "replace") or "{}")
-    if j.get("hook_event_name") != "PreToolUse": return False
+    if j.get("hook_event_name") != "PreToolUse" or _handback(j): return False
     tool, inp = j.get("tool_name") or "", j.get("tool_input") or {}
-    cmd = str(inp.get("command") or ""); m = AROS_CMD.search(cmd)
-    if tool in SHELLS and ((m and m.group(1) in ("handoff", "status", "now", "takeover", "issue", "pace-off")) or keep_rm(cmd)): return False
+    if only_sh(tool, inp, *STOP_OK): return False
     until = time.strftime("%m/%d %H:%M", time.localtime(q["until"])) if q.get("until") else "?"
     wk = "週" if q.get("kind") == "week" else "5 時間枠"
+    if j.get("agent_id"): deny(f"[AROS {wk}の停止] このアカウントの{wk}の使用率が推定 {q.get('pct', '?')}% に達した．内部エージェントは道具を使わず，ここまでの結果と残りを報告して終える（報告は通る）．"); return True
     deny(f"[AROS {wk}の停止] このアカウントの{wk}の使用率が推定 {q.get('pct', '?')}% に達した（ユーザーの規則：アカウントごとの閾値で全スレッドの活動を止める）．"
          f"道具は aros.py の handoff・status・now・issue（不具合の届け出）と keep-running の印の削除だけを通す．枠の解放（{until} ごろ）か別のアカウントへの切り替えで常駐の監視が「続き」を送るので，その旨をユーザーに一行で伝えて止まる．")
     return True
@@ -570,7 +762,8 @@ def main():
 
 
 def _main():
-    raw = sys.stdin.buffer.read()
+    global _RAW
+    raw = _RAW = sys.stdin.buffer.read()
     if quota_block(raw): return
     if pace_block(raw): return
     if b'"Stop"' in raw:  # 事象の名前は JSON を読んで決める（応答文に PreToolUse の語があっても取りこぼさない．監査 V24-H2）

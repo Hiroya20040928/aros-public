@@ -57,23 +57,64 @@ def top(n=4):  # tasklist は負荷時に 20 s を超えるので，OS の関数
         return "不明"
 
 
+def config():
+    try: c = json.load(open(os.environ.get("AROS_CONFIG") or os.path.join(os.path.expanduser("~"), ".aros", "config.json"), encoding="utf-8"))
+    except Exception: c = {}
+    return c if isinstance(c, dict) else {}
+
+
+def num(*vs):
+    """vs のうち最初の有限の数．数でない設定の例外で main が抜けると，確かめずに起動を許す（監査 audit22-3）．最後の値は必ず数を渡す"""
+    for v in vs:
+        try: x = float(v or "")
+        except (TypeError, ValueError, OverflowError): continue
+        if abs(x) < float("inf"): return x
+
+
 def thresholds(total):
-    try: cfg = json.load(open(os.environ.get("AROS_CONFIG") or os.path.join(os.path.expanduser("~"), ".aros", "config.json"), encoding="utf-8"))
-    except Exception: cfg = {}
-    block = float(os.environ.get("MEMGUARD_BLOCK_GB") or cfg.get("min_commit_gb") or max(2.0, min(4.0, 0.08 * total)))
-    return float(os.environ.get("MEMGUARD_WARN_GB") or 2 * block), block
+    block = num(os.environ.get("MEMGUARD_BLOCK_GB"), config().get("min_commit_gb"), max(2.0, min(4.0, 0.08 * total)))
+    return num(os.environ.get("MEMGUARD_WARN_GB"), 2 * block or "0"), block
 
 
-def running_agents(window=120):
-    """今動いている内部エージェントの数：全ての会話の subagents/ の記録のうち window 秒以内に書かれたもの（全テーマ共通．査読 I09）"""
-    import glob, time
-    root = os.environ.get("AROS_TRANSCRIPTS") or os.path.join(os.path.expanduser("~"), ".claude", "projects"); lim = time.time() - window
-    n = 0
-    for f in glob.glob(os.path.join(root, "*", "*", "subagents", "*.jsonl")):
-        try:
-            if os.path.getmtime(f) >= lim: n += 1
-        except OSError: pass
-    return n
+AGENT_GB = 0.2  # 内部エージェント 1 本の予約の量：親の claude の処理の中で動くので，処理 1 本の確保量の最大（12/24 実測 13 本：中央 0.14 GB・最大 0.18 GB）を上限の見積もりに使う
+HOLD_S = 60  # 予約の寿命：起動の許可から記録（subagents/*.jsonl）の最初の行までの待ちの上限．記録が現れた分は予約から引く
+
+
+def reserve(cap, room):
+    """起動の許可を錠の中で決める（A16-H15：複数の会話が同時に確かめると，全てが同じ起動前の本数を見て上限を超えた）．
+    本数は全ての会話の subagents/ の記録のうち 120 秒以内に書かれたもの（全テーマ共通．査読 I09）．
+    許せば予約を書いて None，許さなければ (種類, 動いている本数, 起動待ちの本数)．room()＝（余裕, 止める線）か None"""
+    import glob, re, time, datetime
+    d = os.path.dirname(os.environ.get("AROS_CONFIG") or os.path.join(os.path.expanduser("~"), ".aros", "config.json")); os.makedirs(d, exist_ok=True)
+    bk = os.path.join(d, "agents_reserved.json"); t0 = time.time()
+    try: lim = float(os.environ.get("AROS_AGENT_LOCK_S") or 20); lim = lim if 0 <= lim <= 25 else 20.0
+    except ValueError: lim = 20.0  # 数でない値の例外で main が抜け，確かめずに起動を許していた（監査 audit20-6）
+    if os.name == "nt": import msvcrt; grab = lambda fd: msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else: import fcntl; grab = lambda fd: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with open(os.path.join(d, "agents.lock"), "a+b") as lk:  # OS の錠：落ちた処理の錠は OS が解く．ファイルは消さない
+        while True:
+            try: lk.seek(0); grab(lk.fileno()); break
+            except OSError:
+                if time.time() - t0 > lim: return "錠", 0, 0  # hook の期限 30 秒より短い
+                time.sleep(0.05)
+        now = time.time()
+        try: res = [t for t in json.load(open(bk, encoding="utf-8")) if 0 <= now - t < HOLD_S]
+        except Exception: res = []
+        root = os.environ.get("AROS_TRANSCRIPTS") or os.path.join(os.path.expanduser("~"), ".claude", "projects"); n = born = 0
+        for f in glob.glob(os.path.join(root, "*", "*", "subagents", "*.jsonl")):
+            try:
+                if os.path.getmtime(f) < now - 120: continue
+                n += 1
+                if not res: continue
+                m = re.search(rb'"timestamp":\s*"([^"]+)"', open(f, "rb").read(262144))  # 記録の始まりの時刻：予約の後に始まったものは予約と同じ 1 本
+                if m and datetime.datetime.fromisoformat(m.group(1).decode().replace("Z", "+00:00")).timestamp() >= min(res) - 1: born += 1
+            except (OSError, ValueError): pass
+        wait = max(0, len(res) - born); r = room()
+        if n + wait >= cap: return "本数", n, wait
+        if r and r[0] - wait * AGENT_GB < r[1]: return "メモリ", n, wait
+        tmp = bk + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh: json.dump(sorted(res + [now])[-64:], fh)
+        os.replace(tmp, bk); return None  # 錠はファイルを閉じる時に OS が解く
 
 
 def main():
@@ -81,24 +122,28 @@ def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     sys.stdin.read()
     if mode == "agent":
-        try: cfg = json.load(open(os.environ.get("AROS_CONFIG") or os.path.join(os.path.expanduser("~"), ".aros", "config.json"), encoding="utf-8"))
-        except Exception: cfg = {}
-        cap = int(os.environ.get("AROS_MAX_AGENTS") or cfg.get("max_agents") or 4); n = running_agents()
-        if n >= cap:
-            print(f"資源の上限：全テーマで動いている内部エージェントが {n}（上限 {cap}．~/.aros/config.json の max_agents）．終わるのを待つか，この会話で直列に処理する．", file=sys.stderr)
+        cap = int(num(os.environ.get("AROS_MAX_AGENTS"), config().get("max_agents"), 4))
+        def room():
+            r = commit_free_gb(); return (r[0], thresholds(r[1])[1]) if r else None
+        no = reserve(cap, room)
+        if no and no[0] == "錠":
+            print("資源の確認：他の会話の確認が終わらず，内部エージェントの本数を確かめられない．もう一度起動するか，この会話で直列に処理する．", file=sys.stderr); sys.exit(2)
+        if no and no[0] == "本数":
+            print(f"資源の上限：全テーマで動いている内部エージェントが {no[1]}，起動待ちが {no[2]}（合計の上限 {cap}．~/.aros/config.json の max_agents）．終わるのを待つか，この会話で直列に処理する．起動待ちは許可の {HOLD_S} 秒後に消える（起動が他の理由で拒否された分も）．", file=sys.stderr)
             sys.exit(2)
     r = commit_free_gb()
     if not r:
         if mode == "start": print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "[AROS 警告] メモリの余裕を測れない（メモリの見張りが働いていない）．内部エージェントの多重の起動を控える．"}}, ensure_ascii=False))
         return
     free, total = r; WARN_GB, BLOCK_GB = thresholds(total)
-    if mode == "agent" and free < BLOCK_GB:
-        print(f"メモリの見張り：コミットの余裕 {free:.1f} GB（上限 {total:.0f} GB）が {BLOCK_GB:.0f} GB 未満のため，内部エージェントの起動を止めた．"
-              f"PC 全体が上限に達すると全ての会話が落ちる（12/14 に発生）．この会話の中で直列に処理するか，余裕が戻るまで待つ．上位：{top()}", file=sys.stderr)
+    if mode == "agent" and no:
+        print(f"メモリの見張り：コミットの余裕 {free:.1f} GB（上限 {total:.0f} GB）が {BLOCK_GB:.0f} GB 未満のため，内部エージェントの起動を止めた（起動待ち {no[2]} 本の分 {no[2] * AGENT_GB:.1f} GB を余裕から引いて比べる）．"
+              f"PC 全体が上限に達すると全ての会話が落ちる（12/14 に発生）．この会話の中で直列に処理する．独立監査（UD-131）は `python -X utf8 env/review_codex.py <束> --out <結果>`（Codex の査読）で代える．上位：{top()}", file=sys.stderr)
         sys.exit(2)
     if mode == "start" and free < WARN_GB:
         msg = (f"[メモリ逼迫] コミットの余裕 {free:.1f} GB / 上限 {total:.0f} GB（{WARN_GB:.0f} GB 未満）．上位：{top()}．"
-               "内部エージェント・重い処理・ブラウザの新しいタブを控え，ユーザーに使っていない大きなアプリ（CAD・ブラウザの多数のタブなど）を閉じてよいか一行で尋ねる．")
+               "内部エージェント・重い処理・並列の試験・ブラウザの新しいタブを控え，直列に処理する．独立監査は env/review_codex.py（Codex の査読）で代える．"
+               "メモリ不足は解消できない恒常の制約としてユーザーが決めた（12/22）：アプリを閉じてよいかをユーザーに尋ねない．")
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}}, ensure_ascii=False))
 
 

@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         f.write(line(tnow - 600, "m1", 100) + line(tnow - 600, "m1", 100) + line(tnow - 500, "m2", 100, "claude-sonnet-5-5"))
     ev = A._quota_events(tnow - 3600)
     chk("(a) 分割行は 1 回，Sonnet は 0.6 倍", sorted(round(w) for _, w in ev) == [300, 500])
-    A.CFG["quota_stop"] = {"aaaaaaaa": 0.80}  # 擬似のアカウント（本物の設定に頼らない）
+    A.CFG.pop("quota_override", None); A.CFG["quota_stop"] = {"aaaaaaaa": 0.80}  # 擬似のアカウント（本物の設定に頼らない）
     A.QUOTA_FULL0 = 1010  # 800 は 79.2%，820 は 81.2%
     acct("aaaaaaaa-aaaa-bbbb-cccc-000000000000"); st, log = {}, []
     A._quota_tick(st, log); chk("(b0) 80% 未満では止めない", not os.path.exists(A.QUOTA_STOP))

@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     os.environ.update(AROS_STATE_DIR=sd, AROS_SHARED=os.path.join(d, "shared"), AROS_CLAUDE_JSON=cj, AROS_TRANSCRIPTS=tr, AROS_QUOTA_S="0")
     sp = importlib.util.spec_from_file_location("aros_qw", os.path.join(ROOT, "aros.py")); A = importlib.util.module_from_spec(sp); sp.loader.exec_module(A)
     json.dump({"oauthAccount": {"accountUuid": "aaaaaaaa-aaaa-bbbb-cccc-000000000000", "organizationUuid": "o"}}, open(cj, "w", encoding="utf-8"))
-    A.CFG["quota_stop"] = {"aaaaaaaa": 0.80}  # 擬似のアカウント（本物の設定に頼らない）
+    A.CFG.pop("quota_override", None); A.CFG["quota_stop"] = {"aaaaaaaa": 0.80}  # 擬似のアカウント（本物の設定に頼らない）
     work = os.path.join(d, "work"); os.makedirs(work); tnow = time.time()
     sid = "11111111-2222-3333-4444-555555555555"; jp = os.path.join(tr, "p", sid + ".jsonl")
 

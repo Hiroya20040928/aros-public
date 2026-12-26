@@ -1,6 +1,7 @@
 """運用の試験（運用要求 1〜20 の 20：複数の独立環境で，隔離・停止・資源競合・交代・継承・指示の取り込み・還元を確かめる）．
 本番の aros.py を別プロセスで動かし，共通の台帳・記録・本体の場所は全て一時フォルダに差し替える（本物には触れない）．"""
 import os, sys, json, subprocess, tempfile, hashlib, re
+os.environ.pop("CLAUDE_CODE_SESSION_ID", None)  # 会話の中から走らせても擬似の会話の名乗りだけで試す（監査 merge20261223-5）
 PYX = os.environ.get("AROS_PY", sys.executable)
 A = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "aros.py")
 base = tempfile.mkdtemp(prefix="aros_ops_")
@@ -58,7 +59,8 @@ r = run("-p", TA, "promote", sk)
 pv = os.path.join(base, "home", "library", "PROVENANCE.json")
 t("試験が合格の技能は共通ライブラリへ還元し出所を残す", r.returncode == 0 and json.load(open(pv, encoding="utf-8"))["csv-check"]["from_theme"] == pa["theme_id"], r.stdout + r.stderr)
 xd = os.path.join(base, "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(TB))); os.makedirs(xd)
-open(os.path.join(xd, "s9.jsonl"), "w", encoding="utf-8").write(json.dumps({"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 10, "cache_read_input_tokens": 150000, "cache_creation_input_tokens": 0}}}) + "\n")
+sys.path.insert(0, os.path.join(os.path.dirname(A), "env")); import ctx_guard as G  # 大きさは門の既定の目安・上限から決める
+open(os.path.join(xd, "s9.jsonl"), "w", encoding="utf-8").write(json.dumps({"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 10, "cache_read_input_tokens": G.limits({})[0] + 20000, "cache_creation_input_tokens": 0}}}) + "\n")
 run("-p", TB, "now")
 t("文脈が大きいとセッションの交代を勧める（要求 8・9）", "セッションの交代" in open(os.path.join(TB, "management", "NOW.md"), encoding="utf-8").read())
 t("小さいテーマには交代を勧めない", "セッションの交代を推奨" not in open(os.path.join(TA, "management", "NOW.md"), encoding="utf-8").read())
@@ -157,7 +159,7 @@ import time as _tm
 RD = os.path.join(base, "state", "rotations")
 def rot_start(env_extra):
     return subprocess.Popen([PYX, "-X", "utf8", A, "-p", TB, "rotate"], env=dict(os.environ, **env_extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
-def pending_tag(timeout=20):
+def pending_tag(timeout=90):  # 12/26：CPU 100 % の時に 20 秒では票が現れず，後の試験が None で落ちた
     end = _tm.time() + timeout
     while _tm.time() < end:
         for f in (os.listdir(RD) if os.path.isdir(RD) else []):  # 票（*.json）だけ読む：錠 _issue.lock は PID の整数で，読むと AttributeError（Codex 監査）
@@ -205,21 +207,21 @@ r = subprocess.run([PYX, "-X", "utf8", A, "takeover", tag], env=dict(os.environ,
 o, e = pr.communicate(timeout=60)
 t("交代先の takeover で交代が成立し，記録が残る（査読 A03）", r.returncode == 0 and pr.returncode == 0 and "成立" in o and any("成立" in str(x) for x in json.load(open(os.path.join(TB, ".aros", "project.json"), encoding="utf-8")).get("rotations", [])), (r.stderr, e))
 t("門：受領の後は交代元の道具を拒否し，印の削除と状況の参照だけ通す（査読 A04・A05）", '"deny"' in gate("PreToolUse", "old-sess2", "Bash", {"command": "ls"}) and '"deny"' in gate("PreToolUse", "old-sess2", "Edit", {"file_path": "a"}) and gate("PreToolUse", "old-sess2", "Bash", {"command": "rm E:/x/keep-running"}) == "" and '"deny"' in gate("PreToolUse", "old-sess2", "Bash", {"command": "rm E:/x/keep-running; rm -rf /"}) and gate("PreToolUse", "new-sess", "Edit", {"file_path": "a"}) == "")  # 擬似パス（公開の走査の対象外）
-os.makedirs(os.path.join(base, "state", "ctx_guard"), exist_ok=True); open(os.path.join(base, "state", "ctx_guard", "big.ctx"), "w").write("170000"); open(os.path.join(base, "state", "ctx_guard", "big.n"), "w").write("1")
+os.makedirs(os.path.join(base, "state", "ctx_guard"), exist_ok=True); open(os.path.join(base, "state", "ctx_guard", "big.ctx"), "w").write(str(G.limits({})[1] + 10000)); open(os.path.join(base, "state", "ctx_guard", "big.n"), "w").write("1")
 t("門：文脈が上限を超えたら交代に要る道具以外を拒否（査読 C01・C02）", '"deny"' in gate("PreToolUse", "big", "Edit", {"file_path": "src.py"}) and '"deny"' not in gate("PreToolUse", "big", "Bash", {"command": 'python -X utf8 ".aros/aros.py" handoff a b c'}) and '"deny"' not in gate("PreToolUse", "big", "Write", {"file_path": "x/HANDOFF_note.md"}))
-open(os.path.join(base, "state", "ctx_guard", "brk.ctx"), "w").write("170000"); open(os.path.join(base, "state", "ctx_guard", "brk.n"), "w").write("1")
+open(os.path.join(base, "state", "ctx_guard", "brk.ctx"), "w").write(str(G.limits({})[1] + 10000)); open(os.path.join(base, "state", "ctx_guard", "brk.n"), "w").write("1")
 json.dump({"tag": "Rbrk0001", "from": "brk", "status": "expired", "t": _tm.time() - 300, "expired_t": _tm.time() - 200}, open(os.path.join(RD, "Rbrk0001.json"), "w", encoding="utf-8"))
 _b1 = gate("PreToolUse", "brk", "Edit", {"file_path": "src.py"})
 json.dump({"tag": "Rbrk0002", "from": "brk", "status": "expired", "t": _tm.time() - 100, "expired_t": _tm.time() - 50}, open(os.path.join(RD, "Rbrk0002.json"), "w", encoding="utf-8"))
 _b2 = gate("PreToolUse", "brk", "Edit", {"file_path": "src.py"})
-open(os.path.join(base, "state", "ctx_guard", "brk.ctx"), "w").write("190000"); _b4 = gate("PreToolUse", "brk", "Edit", {"file_path": "src.py"})
-open(os.path.join(base, "state", "ctx_guard", "brk.ctx"), "w").write("170000")
+open(os.path.join(base, "state", "ctx_guard", "brk.ctx"), "w").write(str(int(G.limits({})[1] * 1.15) + 6000)); _b4 = gate("PreToolUse", "brk", "Edit", {"file_path": "src.py"})
+open(os.path.join(base, "state", "ctx_guard", "brk.ctx"), "w").write(str(G.limits({})[1] + 10000))
 t("門：交代の不成立による解除は上限の 1.15 倍まで（監査 V10-M2）", '"deny"' in _b4, _b4)
 json.dump({"tag": "Rbrk0003", "from": "brk", "status": "accepted", "t": _tm.time() - 10, "accepted_t": _tm.time() - 5, "to": "brk-new"}, open(os.path.join(RD, "Rbrk0003.json"), "w", encoding="utf-8"))
 _b3 = gate("PreToolUse", "brk", "Grep", {"pattern": "x"})
 t("門：上限を超えても交代が 2 回続けて不成立なら拒否を警告に落とし（1 回では拒否），受領の後は交代元を拒否（12/15 交代 5 回不成立で調査も修正もできず停止）", '"deny"' in _b1 and '"deny"' not in _b2 and "不成立" in _b2 and '"deny"' in _b3, (_b1, _b2, _b3))
 for _f in ("Rbrk0001.json", "Rbrk0002.json", "Rbrk0003.json"): os.remove(os.path.join(RD, _f))
-open(os.path.join(base, "state", "ctx_guard", "big2.ctx"), "w").write("170000"); open(os.path.join(base, "state", "ctx_guard", "big2.n"), "w").write("1")
+open(os.path.join(base, "state", "ctx_guard", "big2.ctx"), "w").write(str(G.limits({})[1] + 10000)); open(os.path.join(base, "state", "ctx_guard", "big2.n"), "w").write("1")
 os.makedirs(os.path.join(base, "cfg"), exist_ok=True); json.dump({"ctx_enforce": "warn"}, open(os.environ["AROS_CONFIG"], "w"))
 _w = gate("PreToolUse", "big2", "Edit", {"file_path": "src.py"}); t("門：ctx_enforce=warn では拒否せず交代の警告だけ（段階適用）", '"deny"' not in _w and "AROS 交代" in _w, _w)
 os.remove(os.environ["AROS_CONFIG"])
@@ -228,23 +230,23 @@ t("門：停止中のテーマでは書き込みを拒否し，読み取りと a
 run("-p", TB, "resume")
 gate("PreToolUse", "c1", "Bash", {"command": "python .aros/aros.py status"})
 t("門：aros.py の呼び出しを記録し，呼び出し元を特定できる（査読 I02）", json.load(open(os.path.join(base, "state", "calls", "c1.json"), encoding="utf-8"))["sid"] == "c1")
-t("閾値は 1 か所：門と aros.py が同じ値（査読 C03）", G.limits({}) == (120000, 160000) and G.limits({"rotate_tokens": 90000}) == (90000, 120000))
-H = os.environ["AROS_HOME"]; os.makedirs(H, exist_ok=True); import shutil as _sh; _sh.copy2(A, os.path.join(H, "aros.py")); open(os.path.join(H, "VERSION"), "w").write("9.9.9")
+t("閾値は 1 か所：門と aros.py が同じ値（査読 C03）", G.limits({}) == (180000, 225000) and G.limits({"rotate_tokens": 90000}) == (90000, 120000))
+H = os.environ["AROS_HOME"]; os.makedirs(H, exist_ok=True); import shutil as _sh; _sh.copy2(A, os.path.join(H, "aros.py")); _sh.copytree(os.path.join(os.path.dirname(A), "env"), os.path.join(H, "env"), ignore=_sh.ignore_patterns("__pycache__"), dirs_exist_ok=True); open(os.path.join(H, "VERSION"), "w").write("9.9.9")
 r = subprocess.run([PYX, "-X", "utf8", os.path.join(TA, ".aros", "aros.py"), "status"], cwd=TA, capture_output=True, text=True, encoding="utf-8", errors="replace")
 t("回帰試験の合格の記録が無い版は自動で配らない（査読 E02）", r.returncode == 0 and "自動で更新" not in r.stderr and json.load(open(os.path.join(TA, ".aros", "project.json"), encoding="utf-8"))["aros_version"] != "9.9.9", r.stderr[-300:])
-json.dump({"9.9.9": {"ok": True, "sha": M.sha_norm(os.path.join(H, "aros.py"))}}, open(os.path.join(base, "shared", "releases.json"), "w"))
+json.dump({"9.9.9": {"ok": True, "sha": M.sha_norm(os.path.join(H, "aros.py")), "gates": M.gate_shas(os.path.join(H, "env"))}}, open(os.path.join(base, "shared", "releases.json"), "w"))
 r = subprocess.run([PYX, "-X", "utf8", os.path.join(TA, ".aros", "aros.py"), "status"], cwd=TA, capture_output=True, text=True, encoding="utf-8", errors="replace")
 t("テーマの写しは本体の新しい版に自分で更新し，同じ命令をやり直す（常時配布）", r.returncode == 0 and "自動で更新" in r.stderr and json.load(open(os.path.join(TA, ".aros", "project.json"), encoding="utf-8"))["aros_version"] == "9.9.9", r.stderr[-300:])
 os.remove(os.path.join(H, "VERSION"))
 PD = os.path.join(base, "perfproj"); os.makedirs(os.path.join(PD, "p", "s1", "subagents"))
 import datetime as _dt; T0 = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=400)  # 過去の時刻（未来の時刻は窓の外）
-def U(i, ctx, sub=False): return json.dumps({"type": "assistant", "cwd": TA, "timestamp": (T0 + _dt.timedelta(seconds=10 * i)).isoformat().replace("+00:00", "Z"), "message": {"id": f"m{i}{sub}", "model": "claude-sonnet-5-5" if sub else "claude-opus-5-5", "usage": {"input_tokens": 10, "cache_read_input_tokens": ctx, "cache_creation_input_tokens": 0, "output_tokens": 100}, "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "a.txt"}}]}})
+def U(i, ctx, sub=False): return json.dumps({"type": "assistant", "cwd": TA, "timestamp": (T0 + _dt.timedelta(seconds=10 * i)).isoformat().replace("+00:00", "Z"), "message": {"id": f"m{i}{sub}", "model": "claude-sonnet-5-5" if sub else "claude-opus-5-5", "usage": {"input_tokens": 10, "cache_read_input_tokens": ctx, "cache_creation_input_tokens": 0, "output_tokens": 100}, "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "a.txt"}}]}}, separators=(",", ":"))  # 実物の記録と同じ，空白の無い書式
 open(os.path.join(PD, "p", "s1.jsonl"), "w", encoding="utf-8").write("\n".join(U(i, 200000) for i in range(30)) + "\n")
 open(os.path.join(PD, "p", "s1", "subagents", "a1.jsonl"), "w", encoding="utf-8").write("\n".join(U(i, 1000, True) for i in range(5)) + "\n")
 PA = os.path.join(os.path.dirname(A), "env", "perf_audit.py")
 r = subprocess.run([PYX, "-X", "utf8", PA, "--days", "1", "--root", PD, "--json", "--cache", os.path.join(base, "pc.json")], capture_output=True, text=True, encoding="utf-8")
 J = json.loads(r.stdout) if r.returncode == 0 else {}
-t("性能監査：主管と内部を分け，応答・重み付きを数える", J and J["main"]["turns"] == 30 and J["sub"]["turns"] == 5 and J["main"]["weighted"] == round(30 * (10 + 0.1 * 200000 + 500)), (r.stderr, J.get("main")))
+t("性能監査：主管と内部を分け，応答・重み付きを数える", J and J["main"]["turns"] == 30 and J["sub"]["turns"] == 5 and J["main"]["weighted"] == round(30 * (10 + 0.05 * 200000 + 500)), (r.stderr, J.get("main")))
 t("性能監査：主管の肥大化と重複読み込みを警告", J and any("肥大化" in f for f in J["flags"]) and any("重複読み込み" in f for f in J["flags"]), J.get("flags"))
 open(os.path.join(PD, "p", "s1.jsonl"), "a", encoding="utf-8").write(U(31, 200000) + "\n")
 r2 = subprocess.run([PYX, "-X", "utf8", PA, "--days", "1", "--root", PD, "--json", "--cache", os.path.join(base, "pc.json")], capture_output=True, text=True, encoding="utf-8")
