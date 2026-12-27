@@ -6,5 +6,5 @@ want = sorted(["CLAUDE.md", ".gitignore", "archive/.keep", "reports/.keep", "src
   "governance/USER_DIRECTIVES.md", "governance/RISKS.md", "knowledge/LESSONS.json", "knowledge/HYPOTHESES.md", "knowledge/ASSUMPTIONS.md",
   "knowledge/DEAD_ENDS.md", "knowledge/KNOWLEDGE.md", "knowledge/STRATEGY.md", "knowledge/DECISIONS/README.md",
   "management/HANDOFF.md", "management/REVIEW_REGISTER.json",
-  ".claude/agents/researcher.md", ".claude/agents/implementer.md", ".claude/agents/verifier.md"])
+  ".claude/agents/researcher.md", ".claude/agents/implementer.md", ".claude/agents/verifier.md", ".claude/agents/research-director.md"])
 print("余分:", set(got) - set(want), "不足:", set(want) - set(got)); sys.exit(0 if got == want else 1)

@@ -7,6 +7,9 @@
   PY -X utf8 aros.py [-p ..] start <票> | done <票> | fail <票> <理由> | infeasible <票> <理由> | defer <票> <期日 ISO> <理由> | terminal | drift | unstall <票> <理由> | supersede <票> <置き換え先の票> <理由> | status
   PY -X utf8 aros.py [-p ..] handoff <済み> <未解決> <次の一手> [判断と理由]
   PY -X utf8 aros.py [-p ..] lesson <分類> <観測した失敗> <根本原因> <一般原則> <強制の方法>
+  PY -X utf8 aros.py [-p ..] family [<系統の名> <原理> [既存の系統との違い]]      手法の系統の登録・一覧
+  PY -X utf8 aros.py [-p ..] exp <要求ID> <系統> <仮説ID> <支持|棄却|判別不能|無効> <指標:大か小=値> <新しく分かったこと|なし> [失敗の原因]   実験の台帳
+  PY -X utf8 aros.py [-p ..] exp-flag <要求ID> <矛盾|評価器|予算> <内容>   即時の停滞　|　brief <要求ID>  独立の検討役に渡す材料　|　replan <要求ID> [文書]  見直し（停止の解除）
   PY -X utf8 aros.py [-p ..] check                         目的・要求の無断変更，雛形のままの目的，停滞，阻まれた票，古い doing，教訓の試験
   PY -X utf8 aros.py [-p ..] approve charter|requirements "<ユーザーの発言の原文の一部（8 字以上）>" [--session <会話ID>]
                                                            Claude Code の記録の中のユーザーの発言に実在する引用だけを承認の証拠として受け付ける
@@ -19,8 +22,9 @@
   PY -X utf8 aros.py lease <資源> <上限> [--ttl <分>] | release <資源> <札>   全テーマ共通の資源の貸出（同時の内部エージェント数など）
   PY -X utf8 aros.py session-start                         開始時の状況の表示（任意．通常はテーマの CLAUDE.md が @management/NOW.md を読む）
 規則：要求ID の無い票・自明な完了判定（exit 0 など）・不在の依存は登録不可．完了は判定のコマンドの合格だけ．
-同じ票の失敗 2 回で停滞．同じ要求で未解決の停滞 2 件なら check が階層的な見直し（仮説の判別→前提→評価指標→目的）を求める．"""
-import copy, sys, os, pathlib, json, sqlite3, subprocess, datetime, hashlib, shutil, glob, re, tempfile, time, itertools
+同じ票の失敗 2 回で停滞．同じ要求で未解決の停滞 2 件なら check が階層的な見直し（仮説の判別→前提→評価指標→目的）を求める．
+研究の停滞：同じ原因の失敗 2，系統ごとの連続の失敗 3，改善なし 5，知見なし 10 で，その要求の票を渡さない（設定 stagnation で変える）．要求に "kind":"research" があれば，実験の記録なしに票を終えられない．"""
+import copy, sys, os, pathlib, json, math, sqlite3, subprocess, datetime, hashlib, shutil, glob, re, tempfile, time, itertools, unicodedata
 
 def _sh(cmd):
     """完了判定・試験のコマンドを POSIX の sh で走らせる引数（Windows の cmd.exe は ' を引用と解さず && を手元で解すため．12/15）"""
@@ -243,6 +247,11 @@ def db(root):
     for col in ("owner", "claimed", "criteria", "watch", "done_fp", "evidence", "until"):  # until：保留（deferred）の期日  # 評価基準・監視するファイルの指紋と合格の証拠（査読 Q04・Q05・Q07）
         if col not in cols: c.execute(f"alter table task add column {col} text")
     c.execute("create table if not exists log(t text, task int, event text, detail text)")
+    c.execute("create table if not exists family(name text primary key, principle text, diff text, t text)")  # 研究の停滞の検出（系統・実験・即時の旗・見直し）．追記だけ
+    c.execute("create table if not exists exp(id integer primary key, t text, req_id text, family text, hyp text, verdict text, metric text, dir text, value real, learned text, cause text, task int, who text)")
+    c.execute("create table if not exists exp_flag(id integer primary key, t text, req_id text, kind text, text text)")
+    c.execute("create table if not exists replan(id integer primary key, t text, req_id text, path text, sha text, last_exp int, last_flag int, max_exp int)")
+    c.execute("create table if not exists stag_hold(req_id text, key text, exp int, text text, primary key(req_id, key, exp))")  # 線に届いた事実．しきい値を後で緩めても消えない（監査 42-中1）
     return c
 
 
@@ -307,9 +316,303 @@ def wake(c):  # 期日の来た保留の票を ready に戻す
         if c.execute("update task set status='ready',updated=? where id=? and status='deferred'", (now(), r["id"])).rowcount: ev(c, r["id"], "wake", f"期日 {r['until']} が来た")
 
 
+# ---------- 研究の停滞：実験の台帳・検出・見直し（決定の記録 knowledge/DECISIONS/20261226_stagnation_engine.md） ----------
+STAG_DEF = {"same_cause": 2, "same_family": 3, "no_gain": 5, "no_learn": 10, "review_every": 10, "min_gain": 0.01}  # 資料「行き詰まりの打破」4.2 の推奨値．運用の初期値であり普遍の値ではない
+VERDICTS, FLAGS = ("支持", "棄却", "判別不能", "無効"), ("矛盾", "評価器", "予算")
+LAYERS = ("模型", "問題設定", "制約", "評価指標", "目的")
+_NONE = {"", "なし", "無し", "無", "-", "ー", "none"}
+DIRECTOR = """## 検討役への依頼（この節は定型文．研究の経緯は含まない）
+あなたはこの研究の経緯を知らない独立の検討役である．上の目的・要求・事実だけを材料にし，今の手法を続ける前提を置かない．日本語で，次の順に答える．
+1. 反復の判定：事実の表の系統は，原理から見て本当に別の手法か．名前だけが違う同じ系統を挙げ，理由を書く．
+2. 対立仮説：改善しない理由の仮説を 3 つ以上．互いに両立しないものを含め，各仮説を棄却する観測を書く．
+3. 解の存在：要求を満たす解が存在するための必要条件を，保存則・上限・次元・概算から書き，今の事実と矛盾しないかを判定する．
+4. 次の 12 の思考操作のうち原理の異なる 4 つ以上を別々に使い，未使用の系統の案を出す（操作の名を書く）：
+   第一原理思考（物理法則・数学的定義から組み直す）／逆問題化（欲しい結果が成り立つ条件から逆算）／双対問題化（別の数学的表現へ変換）／制約緩和（どの制約が解の存在を妨げるか）／極限解析（変数を 0 や無限大へ）／最小問題化（最小の構成でも起きるか）／反例探索（今の理論を破る例を作る）／異分野転用（同じ数学的構造を持つ他分野）／アブダクション（異常を説明する仮説を作る）／問題分解（独立に解ける部分へ分ける）／問題再定義（解くべき問題を立て直す）／負の結果の研究化（成り立たない条件を成果として評価する）
+5. 判別実験：実験・棄却する仮説・棄却と判定する結果・費用の表．棄却できる仮説の数 ÷ 費用の大きい順．
+6. 見直すべき階層（模型・問題設定・制約・評価指標・目的）と理由．最も疑わしい前提を 1 つ名指しする．
+"""
+
+
+def _nk(s): return unicodedata.normalize("NFKC", str(s or "")).strip()
+def _nn(s): return re.sub(r"\s+", "", _nk(s)).casefold()  # 空白・全角半角・大小の違いだけの文を同じとみなす比較用
+
+
+def stag_conf():  # (しきい値，誤りの一覧)．誤った値は既定に替え，check に出す
+    raw = CFG.get("stagnation"); v, bad = dict(STAG_DEF), []
+    if raw is None: return v, bad
+    if not isinstance(raw, dict): return v, [f"設定の誤り：stagnation は辞書で書く（今の値 {raw!r}）．既定の値で判定している"]
+    for k, x in raw.items():
+        if k not in STAG_DEF: bad.append(f"設定の誤り：stagnation.{k} という項目は無い（{'・'.join(STAG_DEF)}）")
+        elif isinstance(x, bool) or not (isinstance(x, (int, float)) and 0 <= x < 1 if k == "min_gain" else isinstance(x, int) and x >= 1):
+            bad.append(f"設定の誤り：stagnation.{k} は{'0 以上 1 未満の数' if k == 'min_gain' else '1 以上の整数'}（今の値 {x!r}）．既定の {STAG_DEF[k]} で判定している")
+        else: v[k] = x
+    return v, bad
+
+
+def family_add(c, name, principle, diff=""):
+    """系統の登録．名前だけ替えた同じ手法を新しい系統と数えさせない"""
+    name, principle, diff = _nk(name), _nk(principle), _nk(diff); old = c.execute("select * from family").fetchall()
+    if not name or re.search(r"[:|\n]", name): raise Refuse("系統の名は空にせず，「：」「|」・改行を含めない")
+    if len(_nn(principle)) < 10: raise Refuse("系統の原理（何によって要求を満たすか）を 10 字以上で書く")
+    for r in old:
+        if _nn(r["name"]) == _nn(name): raise Refuse(f"系統 {r['name']} は登録済み（原理：{r['principle'][:60]}）")
+        if _nn(r["principle"]) == _nn(principle): raise Refuse(f"原理が登録済みの系統 {r['name']} と同じ．名前だけを替えた系統は登録しない")
+    if old and len(_nn(diff)) < 10: raise Refuse("2 つ目からの系統は，既存の系統（" + "・".join(r["name"] for r in old[:8]) + "）との原理の違いを 10 字以上で書く")
+    c.execute("insert into family values(?,?,?,?)", (name, principle, diff, now())); return name
+
+
+def _family(c, name): return next((r["name"] for r in c.execute("select name from family") if _nn(r["name"]) == _nn(name)), None)
+
+
+def _metric(s):  # 「名:大=値」「名:小=値」「名=値」→ (名, 向きか "", 値)
+    m = re.fullmatch(r"\s*([^=]+?)\s*(?::\s*(大|小))?\s*=\s*(\S+)\s*", _nk(s))
+    try: v = float(m[3].replace(",", "")) if m else math.nan
+    except ValueError: v = math.nan
+    if not math.isfinite(v): raise Refuse(f"指標は「<名>:大=<値>」か「<名>:小=<値>」（大きい・小さい方が良い）．値は有限の数だけ，単位は名に書く（例 損失[W]:小=3.2）：{s}")
+    return m[1], m[2] or "", v
+
+
+def exp_add(c, root, req, fam, hyp, verdict, metric, learned, cause="", who=None, task=""):
+    if req not in reqs(root): raise Refuse(f"要求ID {req} が REQUIREMENTS.json に無い")
+    f = _family(c, fam); verdict, hyp = _nk(verdict), _nk(hyp)
+    if not f: raise Refuse(f"系統 {fam} が未登録．先に `family <名> <原理> <既存の系統との違い>`（登録済み：{'・'.join(r[0] for r in c.execute('select name from family')) or 'なし'}）")
+    if verdict not in VERDICTS: raise Refuse("判定は " + "・".join(VERDICTS))
+    hp = os.path.join(root, "knowledge", "HYPOTHESES.md"); ht = _nk(open(hp, encoding="utf-8", errors="replace").read()) if os.path.exists(hp) else ""
+    if not re.fullmatch(r"\S*\d\S*", hyp) or not re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(hyp) + r"(?![A-Za-z0-9_-])", ht):
+        raise Refuse(f"仮説 {hyp} が knowledge/HYPOTHESES.md に無い．仮説（H1 のように数字を含む ID）と，それを棄却する結果を先に書く")
+    learned, cause = (("" if _nn(x) in _NONE else str(x).strip()) for x in (learned, cause))
+    if verdict == "無効" and not cause: raise Refuse("無効（不具合・中断）にした理由を最後の引数に書く（回数に数えないので，失敗を無効と書かない）")
+    if verdict == "無効" and _nn(metric) in _NONE: n = d = v = None
+    else:
+        n, d, v = _metric(metric); old = next((r for r in c.execute("select metric,dir from exp where req_id=? and metric is not null and verdict!='無効' order by id", (req,)) if _nn(r["metric"]) == _nn(n)), None)
+        if old: n = old["metric"]
+        if old and d and d != old["dir"]: raise Refuse(f"指標 {n} の向きは最初の記録で「{old['dir']}」と決まっている．評価の仕方を変えたなら別の名にする")
+        if not old and not d: raise Refuse(f"指標 {n} は初めて使う．大きい方が良いなら「{n}:大=…」，小さい方が良いなら「{n}:小=…」")
+        d = d or old["dir"]
+    tk = c.execute("select id,owner from task where req_id=? and status='doing' order by id", (req,)).fetchall()
+    if task:
+        r = get(c, task); tk = [r]
+        if r["req_id"] != req or r["status"] not in ("ready", "doing", "stale"): raise Refuse(f"票 {r['id']} は要求 {req} の続いている票でない（要求 {r['req_id']}，{r['status']}）")
+    elif len(tk) > 1:  # 並行する票の実験を取り違えない（監査 34-中4）
+        tk = [r for r in tk if who and r["owner"] == who]
+        if len(tk) != 1 and reqs(root)[req].get("kind") == "research": raise Refuse(f"要求 {req} の着手中の票が複数ある．どの票の実験かを --task <票> で示す")
+    i = c.execute("insert into exp(t,req_id,family,hyp,verdict,metric,dir,value,learned,cause,task,who) values(?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (now(), req, f, hyp, verdict, n, d, v, learned, cause, tk[0]["id"] if len(tk) == 1 else None, who)).lastrowid
+    c.executemany("insert or ignore into stag_hold values(?,?,?,?)", [(req, k, e, x) for k, (e, x) in stag_state(c, req)["hold"].items()]); return i
+
+
+def exp_flag(c, root, req, kind, text):
+    kind = _nk(kind)
+    if req not in reqs(root): raise Refuse(f"要求ID {req} が REQUIREMENTS.json に無い")
+    if kind not in FLAGS: raise Refuse("種類は 矛盾（理論と観測の矛盾）・評価器（評価の欠陥）・予算（予算の超過）")
+    if len(_nn(text)) < 10: raise Refuse("内容（何と何が食い違うか・どの値が超えたか）を 10 字以上で書く")
+    return c.execute("insert into exp_flag(t,req_id,kind,text) values(?,?,?,?)", (now(), req, kind, text.strip())).lastrowid
+
+
+def stag_state(c, req):
+    """要求 1 件の停滞の状態．改善・新しい知見・初めての棄却は全ての記録で判定し，回数は最後の replan より後の無効でない実験だけで数える"""
+    K = stag_conf()[0]; P = c.execute("select last_exp,last_flag,max_exp from replan where req_id=? order by id", (req,)).fetchall()
+    e0, f0 = (P[-1]["last_exp"], P[-1]["last_flag"]) if P else (0, 0)
+    # 数える区間（始点，終点）：最後の見直しの材料より後の全て．加えて，見直しの前の数え方で，材料の後・見直しの前に線へ届いた停滞も残す（監査 39-重大1）
+    segs = [dict(b=b, end=p["max_exp"], old=1) for b, p in zip([0] + [p["last_exp"] for p in P], P) if (p["max_exp"] or 0) > e0] + [dict(b=e0, end=math.inf, old=0)]
+    for g in segs: g.update(n=0, ng=0, nl=0, causes=Counter(), fam=Counter(), hold={})
+    best, known, dead = {}, set(), set(); seen = 0; label = {}; late = set()
+    for r in c.execute("select * from exp where req_id=? and verdict!='無効' order by id", (req,)):
+        m, v = _nn(r["metric"]), r["value"]; up_ = False
+        seen += 1
+        if m not in best:
+            best[m] = v  # 最初の値は基準．改善に数えない（指標の付け替えで逃げられない）
+            if seen > K["no_gain"]: late.add((m, r["id"]))  # 後から足した指標の改善は，見直しを経るまで数えない（新しい名と小さな改善の組を繰り返して逃げられない．監査 34-中3）
+        else:
+            up = (v - best[m]) * (1 if r["dir"] == "大" else -1)
+            if up > 0 and up >= K["min_gain"] * abs(best[m]) * (1 - 1e-9): up_ = True; best[m] = v  # 微小な改善は，累計が min_gain に届いた時に数える
+        k = _nn(r["learned"]); learn = bool(k) and k not in known; known.add(k)
+        h = _nn(r["hyp"]); first = r["verdict"] == "棄却" and h not in dead
+        if r["verdict"] == "棄却": dead.add(h)
+        cz = _nn(r["cause"]); f = r["family"]; label[cz] = r["cause"]
+        for g in segs:
+            if not g["b"] < r["id"] <= g["end"]: continue
+            gain = up_ and not any(q == m and i > g["b"] for q, i in late); hold = g["hold"]
+            g["n"] += 1; g["ng"] = 0 if gain else g["ng"] + 1; g["nl"] = 0 if learn else g["nl"] + 1
+            if r["cause"] and not gain: g["causes"][cz] += 1
+            g["fam"][f] = g["fam"][f] + 1 if not gain and (r["cause"] or r["verdict"] == "判別不能" or not (first or learn)) else 0  # 改善は原因の記入があっても 0 に戻す
+            # 線に届いた事実と，届いた時の実験の番号を残す：後の実験が改善しても，解くのは見直し（replan）だけ（監査 34-重大1）
+            def hit(key, x, line, text):
+                if x >= line: hold[key] = (r["id"] if x == line or key not in hold else hold[key][0], text)
+            if r["cause"] and not gain: hit(("c", cz), g["causes"][cz], K["same_cause"], f"同じ原因の失敗 {g['causes'][cz]} 回（{label[cz][:40]}）")
+            hit(("f", f), g["fam"][f], K["same_family"], f"系統「{f}」の失敗が系統の中で連続 {g['fam'][f]} 回")
+            hit("g", g["ng"], K["no_gain"], f"有効な実験 {g['ng']} 回で指標の改善なし" + ("（途中から足した指標の改善は，見直しまで数えない）" if any(i > g["b"] for _, i in late) else ""))
+            hit("l", g["nl"], K["no_learn"], f"有効な実験 {g['nl']} 回で新しい知見なし")
+    hold = {}
+    for r in c.execute("select key,exp,text from stag_hold where req_id=? and exp>? order by exp", (req, e0)): hold[r["key"]] = (r["exp"], r["text"])  # 記録した時に届いていた線．解くのは，その実験を材料に含む見直しだけ
+    for g in segs: hold.update({json.dumps(k, ensure_ascii=False): (i, x) for k, (i, x) in g["hold"].items() if not g["old"] or i > e0})
+    n = segs[-1]["n"]
+    why = [x for _, x in hold.values()] + [f"{r['kind']}：{r['text'][:60]}" for r in c.execute("select kind,text from exp_flag where req_id=? and id>? order by id", (req, f0))]
+    return {"why": why, "hold": hold, "n": n, "review": n >= K["review_every"]}
+
+
+def stagnant(c, review=False):
+    """停滞で止める要求 → 理由．review=True なら，止めずに俯瞰を求める要求 → 有効な実験の回数．古い state.db（表が無い）は停滞なし"""
+    try: S = {r[0]: stag_state(c, r[0]) for r in c.execute("select req_id from exp union select req_id from exp_flag").fetchall()}
+    except sqlite3.OperationalError as e:
+        if "no such table" in str(e): return {}
+        raise
+    return {k: s["n"] for k, s in S.items() if s["review"] and not s["why"]} if review else {k: s["why"] for k, s in S.items() if s["why"]}
+
+
+def stag_text(req, why): return f"要求 {req} は停滞で止めている（{'／'.join(why)}）．同じ系統を続けず，`brief {req}` → 独立の検討役 → `replan {req}` で見直すと票を再び渡す"
+
+
+def stag_probs(c):
+    out = []
+    for k, why in stagnant(c).items():
+        d = [r[0] for r in c.execute("select id from task where req_id=? and status='doing'", (k,))]
+        out.append(stag_text(k, why) + (f"．着手中の票 {d} は done か fail で閉じる" if d else ""))
+    return out + [f"要求 {k} は前の見直しから有効な実験が {n} 回：俯瞰を 1 回行う（`brief {k}` → 独立の検討役 → `replan {k}`．票は止めていない）" for k, n in stagnant(c, True).items()]
+
+
+def exp_required(c, root, r, no_exp=""):  # "kind":"research" の要求の票は，着手の後の実験の記録が無いまま終えられない（記録が無いと停滞を検出できない）
+    if not root or reqs(root).get(r["req_id"], {}).get("kind") != "research": return
+    t0 = r["claimed"] or (c.execute("select min(t) from log where task=? and event='add'", (r["id"],)).fetchone()[0] or "")
+    if c.execute("select count(*) from exp where task=? and t>=?", (r["id"], t0)).fetchone()[0]: return
+    if not no_exp.strip(): raise Refuse(f"票 {r['id']} は研究の要求 {r['req_id']} の票で，着手（{t0}）の後の，この票の実験の記録が無い．`exp {r['req_id']} <系統> <仮説ID> <支持|棄却|判別不能|無効> <指標:大か小=値> <新しく分かったこと|なし> [失敗の原因] --task {r['id']}` で記録してから終える（文献の整理など，実験を伴わない票は --no-exp \"<理由>\"．所有者の確認を越える --force とは別）")
+    ev(c, r["id"], "exp-missing", no_exp)
+
+
+def _facts_file(root, req, kind):
+    """新しい材料・見直しの文書のパス．同じ秒に作っても別の名にし，空のファイルを先に作って上書きを防ぐ（監査 39-中2）"""
+    d = os.path.join(root, "knowledge", "REPLANS"); os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, f"{kind}_{re.sub(r'[^0-9A-Za-z_-]', '_', req)}_{datetime.datetime.now():%Y%m%d_%H%M%S}_{os.urandom(4).hex()}.md"); open(p, "x").close(); return p
+
+
+def _charter_facts(root):
+    """CHARTER から目的・成功条件・範囲外・制約・締切・資源の節だけを抜く．現状の仮説など，他の節は名も載せず数だけ書く（監査 34-中8）"""
+    out, on, omit, goal = [], False, 0, False; bar = re.compile("仮説|原因|経緯|現状|解釈|方針|知見|判定(の?結果)?([\\s（(:：].*)?$"); keep = False; cut = 0; code = ""  # cut：除いた小見出しの深さ．それより深い見出しは全て除く（監査 39-中1）
+    X = open(os.path.join(root, "governance", "CHARTER.md"), encoding="utf-8").read().splitlines()
+    for i, x in enumerate(X):  # コード囲みは，始まりと同じ記号で始まり以上の長さの行だけが閉じる．閉じる行の無い囲みは囲みとみなさず，後の仮説の節を漏らさない（監査 40-中2）
+        shut = lambda y: re.fullmatch(r" {0,3}" + re.escape(code[0]) + "{%d,}[ \\t]*" % len(code), y); f = re.match(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})", x); was = code
+        if code: code = "" if shut(x) else code
+        elif f: code = f[1]; code = code if any(shut(y) for y in X[i + 1:]) else ""
+        m = None if was or code else re.match(r" {0,3}(#+)\s+(.*)", x); lv = len(m[1]) if m else 0; h = re.sub(r"[ \t]+#+[ \t]*$", "", m[2])if m else ""  # 閉じる #・末尾の空白・強調を除いてから分類する（監査 42-中2）
+        h = re.sub(r"\[([^\]]*)\](\([^)]*\)|\[[^\]]*\])", r"\1", h); h = re.sub(r"[*`\[\]]|~~|(?<!\w)_+|_+(?!\w)", "", h).strip(" \t　")  # 一部分だけの強調・リンクも表示の文字に直す（監査 43-中2）
+        h = re.sub(r"判定[\s　]+(?=(の[\s　]*)?(基準|方法|条件|指標)[\s　]*($|[（(:：]))", "判定", h)  # 「判定 基準」は成功条件なので残す（監査 43-中1）
+        if lv == 1: on = keep = False; cut = 0; continue
+        if lv == 2: on = keep = bool(re.search("目的|成功条件|範囲外|制約|締切|資源", h)) and not bar.search(h); cut = 0; goal |= on and "目的" in h; omit += not on
+        elif lv and keep and not (cut and lv > cut): on = not bar.search(h); cut = 0 if on else lv; omit += not on
+        if on: out.append("##" + x.lstrip() if m else x)
+    return out + ([] if goal else ["（CHARTER に目的の節が無い．要求の文だけから考える）"]) + ([f"（目的・条件でない節 {omit} つは載せていない）"] if omit else [])
+
+
+def brief(c, root, req):
+    """独立の検討役に渡す材料：目的・要求・事実だけ．判定・原因・知見・仮説は設計固着を招くので入れず，件数だけを示す"""
+    R = reqs(root)
+    if req not in R: raise Refuse(f"要求ID {req} が REQUIREMENTS.json に無い")
+    E = c.execute("select e.*,f.principle from exp e left join family f on f.name=e.family where req_id=? order by e.id", (req,)).fetchall(); V = [r for r in E if r["verdict"] != "無効"]
+    G = c.execute("select * from exp_flag where req_id=? order by id", (req,)).fetchall(); scope = [max([r["id"] for r in q], default=0) for q in (E, G)]
+    if not V and not G: raise Refuse(f"要求 {req} の有効な実験も即時の旗も記録が無い．先に exp か exp-flag で事実を記録する")
+    cell = lambda s: re.sub(r"[|\r\n]+", "／", str(s or ""))
+    L = ["# 独立の検討の材料", "", "## 目的（governance/CHARTER.md の抜粋）", *_charter_facts(root), "", f"## 要求 {req}", f"- 文：{R[req].get('text', '')}", f"- 合格基準：{R[req].get('acceptance', '')}"]
+    L += ["", "## 使った系統と原理"] + [f"- {k}：{p}" for k, p in {r["family"]: r["principle"] for r in V}.items()]
+    L += ["", f"## 事実（有効な実験 {len(V)} 件．無効 {len(E) - len(V)} 件は除いた．実験者の判定・原因・知見・仮説は，見方を固定させないため載せていない）", "| 番号 | 日時 | 系統 | 指標（良い向き） | 値 |", "|---|---|---|---|---|"]
+    L += [f"| {r['id']} | {r['t']} | {cell(r['family'])} | {cell(r['metric'])}（{r['dir']}） | {r['value']:g} |" for r in V]
+    if G: L += ["", "## 即時の旗（記録者の申告．観測そのものか解釈かを疑って読む）"] + [f"- {r['t']} {r['kind']}：{cell(r['text'])}" for r in G]
+    p = _facts_file(root, req, "brief"); write_atomic(p, "\n".join(L) + "\n\n" + DIRECTOR)
+    ev(c, None, "brief", json.dumps({"req": req, "file": os.path.basename(p), "sha": sha_norm(p), "exp": scope[0], "flag": scope[1]}, ensure_ascii=False)); return p  # 見直しは，この材料が見た範囲だけを解く
+
+
+REPLAN_FORM = """# 見直し：要求 {req}（{day}）
+> 「> 」で始まる行は書式の案内で，検査の前に除かれる．残しても消してもよい．
+## 止まった理由
+{why}
+## 対立仮説
+> `- <仮説ID>：<内容>` を 3 つ以上（今の説明と両立しないものを含める）．ID は knowledge/HYPOTHESES.md にも書く．
+## 判別実験
+> 全ての仮説が「棄却する仮説」に 1 回は現れる．費用は正の数（全ての行で同じ単位）．
+| 実験 | 棄却する仮説 | 棄却と判定する結果 | 費用 |
+|---|---|---|---|
+## 見直した階層
+> `- <模型か問題設定か制約か評価指標か目的>：<何をなぜ変えるか>` を 1 つ以上．目的・成功条件を変えるときは，元の条件と並べてユーザーに示し，承認（request-approval）を通す．
+## 未使用の系統
+> `- <family で登録した名>：<選ぶ理由>` を 2 つ以上（この要求で有効な実験がまだ無い系統）．
+## 使用済みの系統の再評価
+> 問題設定・制約・評価指標・目的を見直した時だけ，未使用の系統の代わりに数える（上と合わせて 2 つ以上）．`- <使用済みの系統>：<見直しで前の結果が無効になる理由．20 字以上>`．解が存在しないと結論した時は，見直しでなく票を `infeasible` で終える．
+## 解の存在の必要条件
+> 要求を満たす解が存在するための条件と，今の事実との照合（20 字以上）．
+## 独立の検討役の回答
+> `- <テーマの中の回答のファイル>`．`brief {req}` の出力を経緯を渡さずに検討役へ渡し，回答をそのまま `answer_…md`（材料の brief_ を answer_ に替えた名）へ保存する．材料の後に増えた実験・旗は，この見直しでは解けない．
+## 次の実験
+> `- <判別実験の表の実験の名>：<選ぶ理由>`
+"""
+
+
+def replan_new(c, root, req):
+    if req not in reqs(root): raise Refuse(f"要求ID {req} が REQUIREMENTS.json に無い")
+    p = _facts_file(root, req, "replan"); w = stag_state(c, req)["why"]
+    write_atomic(p, REPLAN_FORM.format(req=req, day=now()[:10], why="\n".join("- " + x for x in w) or "- 停滞の検出なし（定期の俯瞰）")); return p
+
+
+def replan(c, root, req, path):
+    """見直しの文書を検査し，合格なら要求の停止を解く．機械が確かめるのは形だけで，中身の質は独立の検討役の回答に依る"""
+    if req not in reqs(root): raise Refuse(f"要求ID {req} が REQUIREMENTS.json に無い")
+    p = os.path.abspath(path if os.path.isabs(path) or os.path.exists(path) else os.path.join(root, path)); bad = []
+    if not os.path.isfile(p) or not inside(p, root): raise Refuse(f"見直しの文書がテーマの中に無い：{path}")
+    sha = sha_norm(p); prev = c.execute("select * from replan where req_id=? order by id desc limit 1", (req,)).fetchone()
+    if c.execute("select 1 from replan where sha=?", (sha,)).fetchone(): raise Refuse("この文書は前の見直しで使った．新しい事実で書き直す")
+    raw, S, cur = [x for x in open(p, encoding="utf-8").read().splitlines() if not x.lstrip().startswith(">")], {}, None
+    for x in raw:
+        if x.startswith("## "): cur = _nk(x[3:]); S.setdefault(cur, [])
+        elif cur: S[cur].append(x)
+    sec = lambda k: S.get(k, [])
+    items = lambda k: [(_nk(m[1]).strip("` "), _nk(m[2])) for x in sec(k) for m in [re.match(r"\s*[-*]\s*(.+?)\s*(?:[：:]\s*(.*))?$", x)] if m]
+    H = {}
+    for i, x in items("対立仮説"):
+        if re.fullmatch(r"\S*\d\S*", i) and len(_nn(x)) >= 5 and _nn(x) not in {_nn(y) for y in H.values()}: H.setdefault(i, x)
+    if len(H) < 3: bad.append(f"対立仮説が {len(H)} つ（3 つ以上．`- H1：<内容>` の形で，同じ文は 1 つと数える）")
+    T = {}; hs = {_nn(k): k for k in H}
+    for x in sec("判別実験"):
+        if not x.strip().startswith("|"): continue
+        q = [_nk(y) for y in x.strip().strip("|").split("|")]
+        if q[0] == "実験" or all(re.fullmatch(r":?-+:?", y) for y in q): continue
+        if len(q) != 4: bad.append(f"判別実験の行の欄が 4 つでない：{x.strip()[:50]}"); continue
+        kill = {_nn(y) for y in re.split(r"[,、\s・]+", q[1]) if y}
+        try: cost = float(q[3].replace(",", ""))
+        except ValueError: cost = 0
+        e = [w for w, no in ((f"仮説 {sorted(kill - set(hs))} が対立仮説に無い", kill - set(hs)), ("棄却する仮説が空", not kill), ("棄却と判定する結果が 5 字未満", len(_nn(q[2])) < 5), ("費用が正の数でない", not (math.isfinite(cost) and cost > 0)), ("実験の名が空か重複", not q[0] or q[0] in T)) if no]
+        if e: bad.append(f"判別実験「{q[0]}」：" + "，".join(e))
+        else: T[q[0]] = (kill, cost)
+    miss = [k for n, k in hs.items() if n not in set().union(*(x[0] for x in T.values()))]
+    if miss or not T: bad.append(f"判別実験で棄却できない仮説がある：{miss}" if T else "判別実験の表に有効な行が無い")
+    lay = [k for k, x in items("見直した階層") if k in LAYERS and len(_nn(x)) >= 10]
+    if not lay: bad.append("見直した階層が無い（" + "・".join(LAYERS) + " のどれかと，何をなぜ変えるかを 10 字以上）")
+    used = {r[0] for r in c.execute("select distinct family from exp where req_id=? and verdict!='無効'", (req,))}
+    fams = {_family(c, k) for k, _ in items("未使用の系統")} - {None} - used
+    redo = {_family(c, k) for k, x in items("使用済みの系統の再評価") if len(_nn(x)) >= 20} & used if set(lay) - {"模型"} else set()
+    if len(fams) + len(redo) < 2: bad.append(f"未使用の系統が {len(fams)} つ，認められる再評価が {len(redo)} つ（合わせて 2 つ以上．未使用の系統はfamily に登録済みで，この要求で有効な実験の無いもの．使用済みの系統の再評価は，模型以外の階層を見直し，前の結果が無効になる理由を 20 字以上書いた時に数える．使用済み：{'・'.join(sorted(used)) or 'なし'}）")
+    if len(_nn("".join(sec("解の存在の必要条件")))) < 20: bad.append("解の存在の必要条件が 20 字未満")
+    a = next((re.sub(r"^\s*[-*]\s*", "", x).strip().strip("`") for x in sec("独立の検討役の回答") if x.strip()), ""); m = re.match(r"\[[^\]]*\]\((.+)\)$", a); a = m[1] if m else a
+    ap = os.path.abspath(os.path.join(root, a)) if a else ""
+    if not ap or not os.path.isfile(ap) or not inside(ap, root) or os.path.getsize(ap) < 200: bad.append(f"独立の検討役の回答のファイルがテーマの中に無いか，200 バイト未満：{a or '未記入'}")
+    elif os.path.normcase(ap) == os.path.normcase(p) or os.path.basename(ap).startswith(("brief_", "replan_")): bad.append("検討役の回答に，この文書・材料（brief_…）・見直しの文書を指定している")
+    else:  # 回答を，それが見た材料に結び付ける（別件・古い材料の回答で解かない．監査 34-中9）
+        bn = re.sub(r"^answer_", "brief_", os.path.basename(ap)); bp = os.path.join(os.path.dirname(ap), bn); logs = [json.loads(r[0]) for r in c.execute("select detail from log where event='brief' order by rowid desc")]
+        src = next((o for o in logs if o["file"] == bn and o["req"] == req), None)
+        if not src: bad.append(f"回答 {os.path.basename(ap)} に対応する材料（brief {req} が作った {bn}）の記録が無い．回答は材料の名の brief_ を answer_ に替えた名で保存する")
+        elif not os.path.isfile(bp) or sha_norm(bp) != src["sha"]: bad.append(f"材料 {bn} が無いか，作った後に書き換えられた．`brief {req}` からやり直す")
+        elif os.path.getmtime(ap) < os.path.getmtime(bp) - 2: bad.append("検討役の回答が材料より古い")
+        elif prev and (c.execute("select 1 from log where event='replan' and detail like ?", (f'%"{bn}"%',)).fetchone() or src["exp"] < prev["last_exp"] or src["flag"] < prev["last_flag"]): bad.append(f"検討役の回答が前の見直しより古い．今の事実で検討し直す（`brief {req}`）")
+    nx = [k for k, x in items("次の実験") if k in T and len(_nn(x)) >= 10]
+    if not nx: bad.append("次の実験が無い（判別実験の表の実験の名と，選ぶ理由を 10 字以上）")
+    if bad: raise Refuse("見直しの文書が要件を満たさない：\n- " + "\n- ".join(bad))
+    c.execute("insert into replan(t,req_id,path,sha,last_exp,last_flag,max_exp) values(?,?,?,?,?,?,(select coalesce(max(id),0) from exp where req_id=?))", (now(), req, os.path.relpath(p, root).replace("\\", "/"), sha, src["exp"], src["flag"], req))  # 材料を作った後の記録は検討されていないので，解く範囲に入れない（監査 34-重大3）
+    ev(c, None, "replan", json.dumps({"req": req, "brief": bn, "answer_sha": sha_norm(ap)}, ensure_ascii=False)); left = stag_state(c, req)["why"]
+    rank = sorted(((len(k) / w, n) for n, (k, w) in T.items()), reverse=True)
+    return ("見直しを記録したが，材料の後の記録で止まったまま（" + "／".join(left) + f"）．`brief {req}` からもう一度見直す" if left else "見直しを記録し，要求の停止を解いた") + "．棄却できる仮説の数 ÷ 費用の順：" + "，".join(f"{n} {s:.3g}" for s, n in rank) + ("" if nx[0] == rank[0][1] or dict((n, s) for s, n in rank)[nx[0]] == rank[0][0] else f"\n注意：次の実験「{nx[0]}」は最も効率の良い「{rank[0][1]}」と違う．理由が妥当かを確かめる") + \
+        ("\n目的を見直した：元の条件と並べてユーザーに示し，request-approval の承認を得るまで CHARTER.md を変えない" if "目的" in lay else "")
+
+
 def ready(c):  # 優先度が先，同じ優先度なら着手中が先（P0 の新しい票は着手中の P4 に割り込む．査読 P04）
-    wake(c); st = {x[0]: x[1] for x in c.execute("select id,status from task")}
-    rs = [r for r in c.execute("select * from task where status in ('ready','doing')") if not deps_state(c, r, st)[0]]
+    wake(c); st = {x[0]: x[1] for x in c.execute("select id,status from task")}; stop = stagnant(c)  # 停滞した要求の票は，見直し（replan）まで渡さない
+    rs = [r for r in c.execute("select * from task where status in ('ready','doing')") if r["req_id"] not in stop and not deps_state(c, r, st)[0]]
     return sorted(rs, key=lambda r: (PRI[r["priority"]], r["status"] != "doing", r["id"]))
 
 
@@ -323,7 +626,7 @@ def claim(c, owner):
     if root and jload(pj_path(root)).get("state") == "paused": raise Refuse("停止中のテーマ（resume で再開）")
     c.execute("begin immediate")  # 2 つのスレッドが同じ票を取らない（監査 A11）
     try:
-        mine = c.execute("select * from task where status='doing' and owner=? order by id", (owner,)).fetchone()
+        stop = stagnant(c); mine = next((r for r in c.execute("select * from task where status='doing' and owner=? order by id", (owner,)).fetchall() if r["req_id"] not in stop), None)
         if mine: c.execute("commit"); return mine
         rs = [r for r in ready(c) if r["status"] == "ready"]
         if not rs: c.execute("commit"); return None
@@ -339,6 +642,8 @@ def claim(c, owner):
 def start(c, i, owner=None):  # 状態の確認と更新を 1 つの条件つき更新で行う（査読 I01）
     r = get(c, i)
     if deps_state(c, r)[0]: raise Refuse(f"票 {r['id']} の依存が未完了：{deps_state(c, r)[0]}")
+    stop = stagnant(c)
+    if r["req_id"] in stop: raise Refuse(stag_text(r["req_id"], stop[r["req_id"]]))
     cur = c.execute("update task set status='doing',owner=?,claimed=?,updated=? where id=? and status='ready'", (owner, now(), now(), r["id"]))
     if cur.rowcount != 1: raise Refuse(f"票 {r['id']} は {get(c, i)['status']}．start できるのは ready だけ")
     ev(c, r["id"], "start", owner or "")
@@ -349,11 +654,12 @@ def own_check(r, caller, force):  # 所有者の照合（査読 I02）．呼び�
         raise Refuse(f"票 {r['id']} の所有者は {r['owner'][:8]}（呼び出し元 {caller[:8]}）．他の会話の票は完了・失敗にしない（理由があれば --force \"<理由>\"）")
 
 
-def done(c, root, i, caller=None, force=""):
+def done(c, root, i, caller=None, force="", no_exp=""):
     r = get(c, i)
     if r["status"] not in ("ready", "doing", "stale"): raise Refuse(f"票 {r['id']} は {r['status']}．done にできるのは ready・doing・stale だけ")
     own_check(r, caller, force)
     if deps_state(c, r)[0]: raise Refuse(f"票 {r['id']} の依存が未完了：{deps_state(c, r)[0]}（依存を飛ばした完了を記録しない）")
+    exp_required(c, root, r, no_exp)
     crit = json.loads(r["criteria"] or "{}")
     if crit and fingerprint(root, crit) != crit:
         bad = [k for k, v in fingerprint(root, crit).items() if v != crit[k]]
@@ -379,7 +685,7 @@ def done(c, root, i, caller=None, force=""):
         cur = c.execute("update task set status='done',updated=?,done_fp=?,evidence=? where id=? and status=? and attempts=?", (now(), fp, evd, r["id"], r["status"], r["attempts"]))
         if cur.rowcount != 1: raise Refuse(f"票 {r['id']} の状態が判定の間に他の処理で変わった．status で確かめてやり直す")
         ev(c, r["id"], "done", evd); return True
-    fail(c, r["id"], f"完了判定が不合格（終了コード {rc}）: " + out[-300:], caller, force); return False
+    fail(c, r["id"], f"完了判定が不合格（終了コード {rc}）: " + out[-300:], caller, force, no_exp); return False
 
 
 DRIFT_COMMITS = 3  # 着手中の票なしに続いてよい commit の数（管理の記録を除く）
@@ -429,10 +735,10 @@ def stale_scan(c, root):  # 合格の後に監視するファイルが変わっ�
     return out
 
 
-def fail(c, i, why, caller=None, force=""):
+def fail(c, i, why, caller=None, force="", no_exp=""):
     r = get(c, i)
     if r["status"] not in ("ready", "doing", "stale"): raise Refuse(f"票 {r['id']} は {r['status']}．fail にできるのは ready・doing・stale だけ")
-    own_check(r, caller, force)
+    own_check(r, caller, force); exp_required(c, root_of(c.execute("pragma database_list").fetchone()[2] or os.sep), r, no_exp)
     a = r["attempts"] + 1
     st = "stalled" if a >= r["max_attempts"] else "ready"
     cur = c.execute("update task set attempts=?,status=?,note=?,owner=null,updated=? where id=? and status=? and attempts=?", (a, st, why, now(), r["id"], r["status"], r["attempts"]))
@@ -715,7 +1021,7 @@ def check(c, root, run_tests=True):
         if r["req_id"] not in R: probs.append(f"票 {r['id']} の要求ID {r['req_id']} が要求台帳に無い")
     for rq, n in c.execute("select req_id,count(*) from task where status='stalled' group by req_id"):
         if n >= 2: probs.append(f"要求 {rq} で未解決の停滞 {n} 件：手法の付け替えをやめ，階層的な見直し（skill rules-research があれば従う）（仮説の判別・前提・評価指標・目的）を行う")
-    probs += drift(c, root)
+    probs += stag_probs(c) + drift(c, root)
     for r in c.execute("select id,req_id,note from task where status='infeasible'"):
         probs.append(f"票 {r['id']}（要求 {r['req_id']}）は実行不能：{(r['note'] or '')[:60]}．要求・前提を見直し，代わりの票へ supersede するか，条件が整えば unstall")
     for r, bad in blocked(c): probs.append(f"票 {r['id']} は依存 {bad} が停滞・実行不能・不在のため永久に始まらない")
@@ -740,9 +1046,9 @@ def check(c, root, run_tests=True):
 
 def cfg_warnings():
     """常駐の監視が見つけた設定の誤り（5 時間枠の閾値・rc_off）を要対処に出す．監視のログだけでは誰も読まず，停止が黙って無効のまま走る（監査 8a31c5b-中1）"""
+    out = stag_conf()[1]
     try: st = jload(ACCT_F) if os.path.exists(ACCT_F) else {}
-    except Exception: return []
-    out = []
+    except Exception: return out
     w = (st.get("quota") or {}).get("warn") if isinstance(st.get("quota"), dict) else None
     if w: out.append(f"設定の誤り：{w}")
     iv = CFG.get("official_query_s")
@@ -838,7 +1144,7 @@ def write_now(c, root, fresh=None):
               "- ユーザーに頼まず自分で交代する：今の小さな区切りで `aros.py handoff` を書き，`aros.py rotate` で新しい会話を開く．新しい会話が `takeover` で受領すると，この会話の道具は門が拒否する．", ""]
     m += ["## 次の作業票（確認を挟まず上から着手する）"]
     if rs: m += [f"- #{r['id']} {r['priority']} {r['req_id']} {r['title']}（{r['status']}．完了判定：`{r['done_check']}`）" for r in rs]
-    elif bl or st or c.execute("select count(*) from task where status='infeasible'").fetchone()[0]: m += ["- 着手できる票なし：停滞・実行不能・阻まれた票の解消（要対処を参照）が先"]
+    elif bl or st or stagnant(c) or c.execute("select count(*) from task where status='infeasible'").fetchone()[0]: m += ["- 着手できる票なし：停滞・実行不能・阻まれた票の解消（要対処を参照）が先"]
     elif c.execute("select count(*) from task where status='deferred'").fetchone()[0]: m += ["- 着手できる票なし：保留の票の期日を待つ間に，要求から新しい票を作る"]
     else: m += ["- 票なし：governance/CHARTER.md と REQUIREMENTS.json から票を作る"]
     if st: m += ["", "## 停滞中の票（同じ手を繰り返さず，見直しの階層を上げる．再開は unstall <票> <何を変えたか>）"] + [f"- #{r[0]} {r[1]} {r[2]}：{r[3]}" for r in st]
@@ -857,7 +1163,7 @@ def write_now(c, root, fresh=None):
 
 # ---------- 報告（正式な状態から即時に作る） ----------
 def report(c, root):
-    pj = jload(pj_path(root)); T = list(c.execute("select * from task order by id"))
+    pj = jload(pj_path(root)); T = list(c.execute("select * from task order by id")); stop = stagnant(c)
     rows = []
     for k, v in reqs(root).items():
         ts = [t for t in T if t["req_id"] == k and t["status"] != "superseded"]  # 置き換え済みの票は数えない
@@ -868,11 +1174,11 @@ def report(c, root):
             except subprocess.TimeoutExpired: rc = "時間切れ"
             a_s = "要求の合格基準：合格" if rc == 0 else f"要求の合格基準：不合格（{rc}）"
         else: a_s = "要求の合格基準のコマンドなし（票が全て完了しても要求の達成は未検証）"
-        rows.append(f"- {k} {v.get('text','')[:40]}：{s}．{a_s}")
+        rows.append(f"- {k} {v.get('text','')[:40]}：{s}{'（研究の停滞で停止中）' if k in stop else ''}．{a_s}")
     def _forced(d):
         try: return bool(json.loads(d or "{}").get("force"))
         except Exception: return False
-    rows += ["", "### 基準の変更・強制の記録（査読 Q07．監査で確かめる）"] + ([f"- 票 {r[0]} {r[1]}：{r[2][:120]}" for r in c.execute("select task,event,detail from log where event in ('criteria-reset','done')") if r[1] == "criteria-reset" or _forced(r[2])] or ["- なし"])
+    rows += ["", "### 基準の変更・強制の記録（査読 Q07．監査で確かめる）"] + ([f"- 票 {r[0]} {r[1]}：{r[2][:120]}" for r in c.execute("select task,event,detail from log where event in ('criteria-reset','exp-missing','done')") if r[1] != "done" or _forced(r[2])] or ["- なし"])
     probs = check(c, root)
     if c.execute("select count(*) from sqlite_master where name='usage'").fetchone()[0] and not {"kind", "prompts"} <= {r[1] for r in c.execute("pragma table_info(usage)")}:
         telemetry(c, root)  # 古い版が作った usage 表（kind・prompts の列が無い）は作り直す．12/16 report が no such column: kind で落ちた
@@ -3376,6 +3682,12 @@ def _pace_tick(st, log):
 
 
 _FMEMO = {}
+_RD = [0, None]  # 記録の読み取りの失敗の回数と最後の例外．補助の関数は失敗を既定の値で返すので，失敗を知る必要がある呼び出し元は前後の回数を比べる（監査 40-中1）
+_CWD_OF = {}  # 記録のパス → 作業フォルダ（読めた時の値）．後で読めなくなった記録が，どのテーマのものかを決める（監査 40-重大2）
+
+
+def _rd_err(e):
+    if not isinstance(e, FileNotFoundError): _RD[0] += 1; _RD[1] = e
 
 
 def _by_stat(fn):
@@ -3390,7 +3702,8 @@ def _by_stat(fn):
         except OSError: _FMEMO.pop(k, None); return fn(p, *a)
         hit = _FMEMO.get(k)
         if hit and hit[0] == sig: return hit[1]
-        v = fn(p, *a)
+        n = _RD[0]; v = fn(p, *a)
+        if _RD[0] != n: return v  # 読めなかった時の値は使い回さない：止まった会話の記録は変わらないので，読めるようになっても直らない
         if len(_FMEMO) > 20000: _FMEMO.clear()  # 溜め続けない
         _FMEMO[k] = (sig, v); return v
     return w
@@ -3430,10 +3743,11 @@ def _jsonl_cwd(p):
                 if '"cwd"' not in ln: continue
                 try:
                     o = json.loads(ln)
-                    if isinstance(o, dict) and o.get("cwd"): return o["cwd"]
+                    if isinstance(o, dict) and o.get("cwd"): _CWD_OF[p] = o["cwd"]; return o["cwd"]
                 except ValueError:
                     m = re.search(r'"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"', ln)
-                    if m: return json.loads('"' + m.group(1) + '"')
+                    if m: _CWD_OF[p] = json.loads('"' + m.group(1) + '"'); return _CWD_OF[p]
+    except OSError as e: _rd_err(e)
     except Exception: pass
     return None
 
@@ -3588,13 +3902,16 @@ def thread_name(root):
     return DEFAULT_NAMES.get(os.path.basename(os.path.abspath(root)), t[:16] or os.path.basename(root))
 
 
+def _slug(root): return re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(root)).lower()
+
+
 def theme_transcript_dir(root):
     """Claude Code の記録の置き場所（作業フォルダの英数字以外を - に置き換えた名前．大文字小文字は区別しない）"""
-    want = re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(root)).lower()
+    want = _slug(root)
     try:
         for d in os.listdir(transcripts_root()):
             if d.lower() == want: return os.path.join(transcripts_root(), d)
-    except OSError: pass
+    except OSError as e: _rd_err(e)
     return None
 
 
@@ -3613,7 +3930,7 @@ def _last_talk(p):
                 o = json.loads(ln)
                 if o.get("type") in ("user", "assistant"): return datetime.datetime.fromisoformat(str(o["timestamp"]).replace("Z", "+00:00")).timestamp()
             except (ValueError, KeyError, AttributeError): continue
-    except OSError: pass
+    except OSError as e: _rd_err(e)
     return None
 
 
@@ -4072,6 +4389,24 @@ def _watch_log(lim=1_000_000):
     return open(lp, "a", encoding="utf-8", buffering=1)
 
 
+def _watch_mutex():
+    """常駐の監視の mutex を取る．("got"＝自分が作った，"other"＝他の処理が持つ，"fail"＝作れない) とエラーの番号を返す．管理者権限の監視が持つ mutex は，通常の権限からはアクセス拒否（5）になる（監査 43-重大2）"""
+    global _ACCT_MUTEX
+    import ctypes
+    k = ctypes.windll.kernel32; h = k.CreateMutexW(None, False, "Local\\AROS_account_watch"); e = k.GetLastError(); _ACCT_MUTEX = h or None
+    return ("other" if e == (183 if h else 5) else "got" if h else "fail"), e
+
+
+def _watch_holder():
+    """pid ファイルが指す，生きている監視の pid（自分を含む）．居なければ 0．pid ファイルは監視の権利証で，最後に書いた 1 本だけが周回する：旧い監視は周回の前に読んで，別の監視の名なら終わり，新しい監視は書いた後に前の持ち主の終わりを待つ（監査 43-重大1・44-重大1〜3）"""
+    p = os.path.join(STATE_DIR, "account_watch.pid")
+    try: h = int(open(p).read()); mt = os.path.getmtime(p)
+    except (OSError, ValueError): return 0
+    if h == os.getpid(): return h
+    if h <= 0 or not _pid_alive(h): return 0
+    c = _proc_created(h); return 0 if c and (not c[0].startswith("py") or c[1] > mt + 2) else h  # 終わった監視の pid を別の処理が使っている
+
+
 def account_watch(once=False, interval=None):
     """常駐の監視（LLM を使わない．~/.claude.json と記録の更新時刻を読むだけ）．多重起動しない"""
     interval = float(os.environ.get("AROS_ACCT_INTERVAL", "15")) if interval is None else interval
@@ -4084,9 +4419,26 @@ def account_watch(once=False, interval=None):
         if os.name == "nt":  # 多重起動の防止は名前つきの mutex（pid の再利用・同時起動に強い．監査 V11-M5）
             import ctypes
             global _ACCT_MUTEX
-            _ACCT_MUTEX = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\AROS_account_watch")
-            if ctypes.windll.kernel32.GetLastError() == 183: return "既に動いている"
-        open(os.path.join(STATE_DIR, "account_watch.pid"), "w").write(str(os.getpid()))
+            par = os.environ.pop("AROS_WATCH_READY", None); end = time.time() + 1800
+            if par:  # 旧い監視からの引き継ぎ：起動を終えたことを知らせ，旧い監視が mutex を放すのを待つ（監査 39-重大3）
+                _watch_reload_if_changed()  # 待つ間にファイルが変わっても気付けるよう，指紋の基準を先に取る
+                write_atomic(os.path.join(STATE_DIR, "account_watch.ready"), str(os.getpid()))
+            bad = 0
+            while True:
+                got, e = _watch_mutex()
+                if got == "got": break
+                if got == "fail":  # 資源の不足など．持ち主が分からないまま周回を始めない．周期の起動が 5 分ごとに試し直す
+                    bad += 1
+                    if bad >= 10: print(f"{now()} 監視の mutex を作れない（エラー {e}）：始めない", file=sys.stderr); return "mutex を作れない"
+                    time.sleep(0.5); continue
+                if not par or time.time() > end: return "既に動いている"
+                if _ACCT_MUTEX: ctypes.windll.kernel32.CloseHandle(_ACCT_MUTEX); _ACCT_MUTEX = None
+                if not _pid_alive(int(par)): par = None  # 旧い監視が居ないのに mutex が在る：もう 1 回だけ確かめ，他の監視なら譲る
+                time.sleep(0.5)
+        prev = _watch_holder(); write_atomic(os.path.join(STATE_DIR, "account_watch.pid"), str(os.getpid())); end = time.time() + 1800
+        while prev and prev != os.getpid() and _pid_alive(prev) and time.time() < end:  # 前の持ち主は，次の周回の前に pid ファイルを読んで終わる．それまで周回を始めない．固まっていれば 30 分で始める（動き出しても周回の前に終わる）
+            time.sleep(0.5)
+            if _watch_holder() not in (0, os.getpid()): return "旧い監視が見張りを続けている"  # 旧い監視が続けると決めて書き戻した
         try:
             if not _raise_self(): print(f"{now()} 監視の優先度を通常に上げられない", file=sys.stderr)
         except Exception as e: print(f"{now()} 監視の優先度を通常に上げられない：{type(e).__name__}: {e}", file=sys.stderr)
@@ -4094,6 +4446,12 @@ def account_watch(once=False, interval=None):
     log = []
     if not once: _watch_reload_if_changed()  # 起動時の指紋を基準にする（監査 V15-B4）
     while True:
+        if not once:
+            hd = _watch_holder()
+            if hd and hd != os.getpid(): print(f"{now()} 別の監視（pid {hd}）が始まった：終わる", file=sys.stderr); return "別の監視へ替わった"
+            if not hd:  # 書いた監視が終わっている・ファイルが無い：権利証を戻す
+                try: write_atomic(os.path.join(STATE_DIR, "account_watch.pid"), str(os.getpid()))
+                except OSError: pass
         lap = [("", time.monotonic())]; tk = lambda n: lap.append((n, time.monotonic()))
         try:
             try: st = jload(ACCT_F) if os.path.exists(ACCT_F) else {}  # 毎回読み直す（手動の実行と状態を共有する．監査 V11-H1）
@@ -4225,7 +4583,7 @@ def _vs_dialogs():
     def cb(h, _):
         if not u.IsWindowVisible(h) or rd(u.GetClassNameW, h) != "#32770" or rd(u.GetWindowTextW, h) != "Visual Studio Code": return True
         own = u.GetWindow(h, 4); t = rd(u.GetWindowTextW, own) if own else ""
-        if not t.endswith("Visual Studio Code") or u.IsWindowEnabled(own): return True
+        if not re.search(r"Visual Studio Code( \[[^\[\]]+\])?$", t) or u.IsWindowEnabled(own): return True  # 管理者権限の VS Code は末尾に「 [Administrator]」が付く．12/27 テレメトリ2027 は，これを見ずに落ちた窓を 3 時間見つけられなかった
         bt = []
         def cc(c, _):
             if rd(u.GetClassNameW, c) == "Button" and u.IsWindowVisible(c): bt.append((c, rd(u.GetWindowTextW, c).replace("&", "")))
@@ -4419,8 +4777,22 @@ def _code_windows():
                 c = ctypes.create_unicode_buffer(64); u.GetClassNameW(h, c, 64); d = wintypes.DWORD(); u.GetWindowThreadProcessId(h, ctypes.byref(d))
                 if c.value.startswith("Chrome_WidgetWin") and d.value: out.append((b.value, d.value))  # ブラウザの頁の題名に同じ語があっても，下の処理名の照合で除く
         return True
-    u.EnumWindows(P(cb), 0)
+    if not u.EnumWindows(P(cb), 0): raise OSError("窓の一覧を読めない（EnumWindows）")  # 失敗を「窓が無い」と誤らない
     return out
+
+
+def _code_main():
+    """窓を見ずに，VS Code の本体 [PID, 作成時刻] を処理の一覧から決める．無ければ None．親も Code.exe のもの・役割つきの子・拡張のサーバを除き，残りで最も古いもの（後から起動した 2 つ目の実行は，窓を開く依頼を渡して終わるだけ）"""
+    import psutil
+    C = {p.info["pid"]: p for p in psutil.process_iter(["pid", "name"]) if (p.info["name"] or "").lower() == "code.exe"}; par = _ppid_map(); out = []
+    for pid, p in C.items():
+        if par.get(pid) in C: continue
+        try: a = p.cmdline(); t = p.create_time()
+        except psutil.Error: continue
+        try: node = p.environ().get("ELECTRON_RUN_AS_NODE")  # 拡張のサーバの印．利用者が .js を開いた本体と，引数の形では区別できない（監査 44-中1）
+        except (psutil.Error, OSError): node = any(re.search(r"[\\/]extensions[\\/]", x) for x in a[1:2])
+        if a and not node and not any(x.startswith("--type=") for x in a[1:]): out.append([t, pid])
+    return min(out)[::-1] if out else None
 
 
 def _proc_gone(pid, ct):
@@ -4438,14 +4810,19 @@ def _keep_marked(sid):
 
 
 def _theme_conv(r, idx, gone):
-    """稼働中のテーマ r の担当の会話と，テーマの最後の発言（退いた会話は除く．内部エージェントを含む）・最後の応答の時刻．対象外は None"""
-    try:
-        if not os.path.exists(pj_path(r)) or jload(pj_path(r)).get("state", "active") != "active": return None
-        E = [e for e in _theme_entries(r, *idx) if e[1] not in gone]
-    except Exception: return None  # 1 テーマの破損で見張りを止めない
+    """稼働中のテーマ r の担当の会話と，テーマの最後の発言（退いた会話は除く．内部エージェントを含む）・最後の応答の時刻．対象外は None．読めない時は例外を上げ，呼び出し元が次の周回で調べ直す（監査 39-中3）"""
+    if not os.path.exists(pj_path(r)) or jload(pj_path(r)).get("state", "active") != "active": return None
+    E = [e for e in _theme_entries(r, *idx, gone) if e[1] not in gone]
     if not E: return None
+    n = _RD[0]
     mt, sid, p, cwd = _pick_conv(E, gone); sub = max(_sub_mtime(e[2], e[1]) for e in E)
-    return {"sid": sid, "jsonl": p, "cwd": r, "root": r, "last": max([sub] + [min(e[0], last_activity(e[2])) for e in E]), "reply": max([sub] + [_last_reply_t(e[2]) for e in E])}
+    x = {"sid": sid, "jsonl": p, "cwd": r, "root": r, "last": max([sub] + [min(e[0], last_activity(e[2])) for e in E]), "reply": max([sub] + [_last_reply_t(e[2]) for e in E])}
+    if _RD[0] != n: raise _RD[1]  # 時刻を読めなかった：既定の値で決めない（監査 40-中1）
+    return x
+
+
+_MG_PATHS = []  # 見張りが知っているテーマの一覧．記録のフォルダの名が衝突するテーマの有無を調べる
+_MG_DB = []  # テーマの一覧を読めないことを知らせた印（読めれば消す）
 
 
 def _main_gone_tick(st, log, tnow=None):
@@ -4460,45 +4837,65 @@ def _main_gone_tick(st, log, tnow=None):
     if not isinstance(M, dict): M = st["vsmain"] = {}
     if not isinstance(Q, dict): Q = st["vsgone"] = {}
     L = st["vslost"] if isinstance(st.get("vslost"), dict) else {}  # 消失を数えたが，戻す対象をまだ調べていないテーマ
-    wins = _code_windows(); pids = {pid for _, pid in wins}; made = {}
+    # 既知の本体の消失は，窓・テーマの一覧・会話の索引より先に数えて残す：どれを読めなくても落下の回数を落とさない（監査 37・38-重大2）
+    dead = {(o["pid"], o["ct"]): _proc_gone(o["pid"], o["ct"]) for o in M.values()}; H = [t for t in st.get("vsmain_hist", []) if tnow - t < 3600]
+    if len(H) != len(st.get("vsmain_hist", [])): st["vsmain_hist"] = H; dirty = True
+    lost = {k: M.pop(k) for k, o in list(M.items()) if dead[(o["pid"], o["ct"])]}
+    lw = st.get("vsloose"); fell = isinstance(lw, list) and len(lw) == 2 and _proc_gone(*lw)  # 窓の一覧を読めない間に見つけた，テーマの分からない本体（監査 43-重大3）
+    if fell: del st["vsloose"]
+    if lost or fell:
+        H.append(tnow); _MG_HOLD = len(H) > MG_LOOP_N; st["vsmain_hist"] = H; L.update({k: dict(o, t=tnow) for k, o in lost.items()}); st["vslost"] = L; jsave(ACCT_F, st)
+    try: wins = _code_windows()
+    except Exception:  # 窓を読めない間も，新しい本体を処理の一覧から覚え，次の消失を数える．テーマとの対応と復旧は，窓を読めるまで待つ
+        b = _code_main()
+        if b and b != st.get("vsloose"): st["vsloose"] = b; jsave(ACCT_F, st)
+        raise
+    pids = {pid for _, pid in wins}; made = {}
     for pid in pids:
         c = _proc_created(pid)
         if c and c[0].startswith("code"): made[pid] = c[1]
-    paths = [t["path"] for t in sdb().execute("select path from themes")]; here = {}
+    here = {}
+    try:
+        paths = [t["path"] for t in sdb().execute("select path from themes")]; _MG_DB.clear()
+        if paths != st.get("vspaths"): st["vspaths"] = paths; dirty = True
+    except (sqlite3.Error, OSError) as e:  # 一覧を読めない間は前の一覧で続ける：新しい本体を覚えないと次の消失を数えられない
+        paths = list({os.path.normcase(os.path.abspath(q)): q for q in [*(st.get("vspaths") or []), *(o["root"] for D_ in (M, lost, L, Q) for o in D_.values())]}.values())  # 更新の直後で前の一覧が無くても，覚えている本体を忘れない（監査 39-重大2）．消えた本体・復旧待ちのテーマも含める（監査 40-重大1）
+        if paths != st.get("vspaths"): st["vspaths"] = paths; dirty = True  # 本体の生死と独立に，次の周回へ残す
+        if not _MG_DB: _MG_DB.append(1); log.append(f"テーマの一覧を読めない（{type(e).__name__}: {e}）：前の一覧 {len(paths)} 件で本体の見張りを続ける")
+    _MG_PATHS[:] = paths
     for title, pid in wins:
         fs = [q for q in paths if _title_has(title, os.path.basename(q.rstrip("/\\")))]
         if len(fs) == 1 and pid in made: here[os.path.normcase(os.path.abspath(fs[0]))] = (fs[0], pid)  # 決められなければ触れない
-    dead = {(o["pid"], o["ct"]): _proc_gone(o["pid"], o["ct"]) for o in M.values()}; lost = {}
-    for k, o in list(M.items()):
+    for k, o in list(M.items()):  # 残っているのは本体が生きているテーマだけ．生きている間は消えたとみなさない（監査 33-重大1：窓の不在 5 分で復旧を始めていた）
         w = here.get(k)
-        if not dead[(o["pid"], o["ct"])]:
-            if w and w[1] == o["pid"]:
-                if o.pop("closed_t", None) is not None: dirty = True
-                if tnow - o["seen"] >= 60: o["seen"] = tnow; dirty = True
-                continue
-            if "closed_t" not in o: o["closed_t"] = tnow; dirty = True  # 本体が落ちる途中は窓が数十秒かけて順に消える（12/26 は 29 秒）：すぐには人が閉じたとみなさない
-            if o["pid"] in pids:
-                if tnow - o["closed_t"] > 120: del M[k]; dirty = True
-                continue
-            if tnow - o["closed_t"] > MG_CLOSE_S: del M[k]; dirty = True
-            continue  # 本体が生きている間は消えたとみなさない（監査 33-重大1：窓の不在 5 分で復旧を始めていた）
-        lost[k] = M.pop(k); dirty = True
+        if w and w[1] == o["pid"]:
+            if o.pop("closed_t", None) is not None: dirty = True
+            if tnow - o["seen"] >= 60: o["seen"] = tnow; dirty = True
+            continue
+        if "closed_t" not in o: o["closed_t"] = tnow; dirty = True  # 本体が落ちる途中は窓が数十秒かけて順に消える（12/26 は 29 秒）：すぐには人が閉じたとみなさない
+        if tnow - o["closed_t"] > (120 if o["pid"] in pids else MG_CLOSE_S): del M[k]; dirty = True
     for k, (r, pid) in here.items():
         if k not in M: M[k] = {"root": r, "pid": pid, "ct": made[pid], "seen": tnow}; dirty = True
-    H = [t for t in st.get("vsmain_hist", []) if tnow - t < 3600]
-    if len(H) != len(st.get("vsmain_hist", [])): st["vsmain_hist"] = H; dirty = True
+    lw = st.get("vsloose")
+    if lw and any(o["pid"] == lw[0] for o in M.values()): del st["vsloose"]; dirty = True  # テーマに結び付けて覚えるまでは消さない（監査 44-中2）
     idx = gone = None
-    if lost:
-        H.append(tnow); _MG_HOLD = len(H) > MG_LOOP_N; st["vsmain_hist"] = H; L.update({k: dict(o, t=tnow) for k, o in lost.items()}); st["vslost"] = L; dirty = True
     if L:
         if dirty: jsave(ACCT_F, st)  # 消失の回数・対象と，新しい本体の観測は，復旧の対象を調べる前に残す．調べる処理が落ち続けても回数は正しく増え，次の周回で続きから調べる（監査 37-重大2）
-        act, rest = [], []; idx, gone = (_conv_index(tnow), _rot_retired()) if rec_on else (None, None)
+        act, rest, err = [], [], {}; idx, gone = (_conv_index(tnow), _rot_retired()) if rec_on else (None, None)
         for k, o in L.items() if rec_on else ():
-            nm = os.path.basename(o["root"].rstrip("/\\")); x = _theme_conv(o["root"], idx, gone); old = o["t"] - o["seen"] > MG_KEEP_S
+            nm = os.path.basename(o["root"].rstrip("/\\"))
+            try: x = _theme_conv(o["root"], idx, gone)
+            except Exception as e:  # 1 テーマの失敗で他のテーマの復旧を止めない．失敗したものだけ残し，期限まで次の周回で調べ直す（監査 38-中1）
+                if tnow - o["t"] <= MG_TTL_S: err[k] = o
+                if not o.get("err") or k not in err: log.append(f"{nm} の会話を調べられない（{type(e).__name__}: {e}）：" + ("次の周回で調べ直す" if k in err else "期限（6 時間）を過ぎたので戻さない"))
+                o["err"] = 1; continue
+            old = o["t"] - o["seen"] > MG_KEEP_S
             run = x and not old and x["last"] >= o["seen"] - (MG_KEEP_S if _keep_marked(x["sid"]) else MG_ACTIVE_S)
             if run: q = Q.get(k) or {"root": o["root"], "n": 0}; q.update(t=o["t"], seen=o["seen"], next=o["t"] + MG_GRACE_S); Q[k] = q; act.append(nm)
             else: rest.append(nm)
-        log.append("VS Code の本体が消えた：" + ("戻す＝" + "，".join(act) if act else "動いていた会話が無いので何もしない" if rec_on else "復旧の設定が切ってあるので戻さない") + ("．戻さない（会話は動いていなかった）＝" + "，".join(rest) if act and rest else "")); st.pop("vslost", None); dirty = True
+        if act or rest or not err: log.append("VS Code の本体が消えた：" + ("戻す＝" + "，".join(act) if act else "動いていた会話が無いので何もしない" if rec_on else "復旧の設定が切ってあるので戻さない") + ("．戻さない（会話は動いていなかった）＝" + "，".join(rest) if act and rest else ""))
+        st.pop("vslost", None); dirty = True
+        if err: st["vslost"] = err
     if dirty: jsave(ACCT_F, st)
     _MG_HOLD = len(H) > MG_LOOP_N
     if _MG_HOLD:
@@ -4512,7 +4909,12 @@ def _main_gone_tick(st, log, tnow=None):
     pend = _pending_all(); marks = _pace_marks(); paced = {str(s).lower() for s in marks} | {idx[1](o["cwd"]) for o in marks.values() if o.get("cwd")}
     def drop(k, why): del Q[k]; jsave(ACCT_F, st); log.append(f"{os.path.basename(k)} の復旧：{why}")
     for k in due:
-        o = Q[k]; w = here.get(k); x = _theme_conv(o["root"], idx, gone)
+        o = Q[k]; w = here.get(k)
+        try: x = _theme_conv(o["root"], idx, gone)
+        except Exception as e:
+            if tnow - o["t"] > MG_TTL_S: drop(k, f"会話を調べられないまま期限（6 時間）を過ぎた（{type(e).__name__}）")
+            else: o["next"] = tnow + MG_RETRY_S; o["why"] = f"{type(e).__name__}: {e}"[:300]; jsave(ACCT_F, st)
+            continue
         if tnow - o["t"] > MG_TTL_S: drop(k, "期限（6 時間）を過ぎたので列から外す"); continue
         if o["n"] >= MG_TRIES: drop(k, f"{MG_TRIES} 回試して成立しなかった（最後：{o.get('why', '')}）．作業票があれば孤立の見張りが続ける"); continue
         if not x: drop(k, "稼働中の会話が無い"); continue
@@ -4785,29 +5187,59 @@ def _reserve_tick(st, log):
 _WATCH_TRY = {}  # 起動し直しに失敗した版 → 回数，"until" → 次に試す時刻
 
 
+def _watch_can_wait():
+    """新しいファイルの版が，準備を知らせて待つ引き継ぎに対応しているか．古い版へ戻す時は，mutex を先に放す従来の引き継ぎを使う"""
+    try: return "AROS_WATCH_READY" in open(os.path.abspath(__file__), encoding="utf-8").read()
+    except (OSError, ValueError): return False
+
+
 def _watch_reload_if_changed():
     """常駐の監視は起動時のコードで動き続けるため，修正がログオンまで効かなかった（12/15：19:40 起動の監視が，直した後もキューを消す旧版で動いていた）．
     自分のファイルが変わり，同じ指紋が 2 周期続き（書き換えの途中で起動し直さない），構文が正しければ，mutex を放して同じ引数で起動し直す．
     子が mutex を取り pid を書いたのを確かめてから自分は終わる．確かめられなければ mutex を取り直して旧版のまま続ける（監視を 0 本にしない．監査 V15-B1・B2）"""
     global _WATCH_SRC, _WATCH_NEW, _ACCT_MUTEX
-    try:
-        h = sha_norm(os.path.abspath(__file__))
-        if _WATCH_SRC is None: _WATCH_SRC = h; return
-        if h == _WATCH_SRC: _WATCH_NEW = None; return
-        if h in _WATCH_TRY and time.time() < _WATCH_TRY.get("until", 0): return  # 失敗した版は間を置いて試し直す（計 3 回まで）
-        if _WATCH_NEW != h: _WATCH_NEW = h; return  # 次の周期も同じ指紋なら起動し直す
-        import py_compile; py_compile.compile(os.path.abspath(__file__), doraise=True, cfile=os.path.join(STATE_DIR, "aros_watch_check.pyc"))
-    except Exception: return  # 書き換えの途中・構文の誤りでは旧版のまま動き続ける
-    print(f"{now()} コードの更新を検出：起動し直す", file=sys.stderr)
     nt = os.name == "nt"; import ctypes
-    if nt and globals().get("_ACCT_MUTEX"): ctypes.windll.kernel32.CloseHandle(_ACCT_MUTEX); _ACCT_MUTEX = None
-    env = {k: v for k, v in os.environ.items() if not k == "AROS_SESSION" or not v.startswith("acct-watch-")}
-    argv = [sys.executable] + list(sys.orig_argv[1:]) if hasattr(sys, "orig_argv") else [sys.executable, "-X", "utf8", os.path.abspath(__file__), "account-watch"]
-    base = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0); child = None
-    for fl in ((base | 0x01000000, base) if nt else (0,)):  # タスクのジョブから外す（親の終了で子が終わらない．監査 V15-B3）．ジョブが許さなければ外さずに起動
-        try: child = subprocess.Popen(argv, env=env, cwd=os.getcwd(), close_fds=True, creationflags=fl); break
-        except OSError as e: print(f"{now()} 新しい版を起動できない：{type(e).__name__}: {e}", file=sys.stderr); continue
-    pf = os.path.join(STATE_DIR, "account_watch.pid"); end = time.time() + float(os.environ.get("AROS_RELOAD_WAIT", "900"))  # 12/15：メモリの逼迫で子の起動に 3 分半かかり，20 秒では待ちきれず旧版に戻った．12/16：子の起動が 295 秒で 300 秒の待ちに間に合わず，02:27 以降の版（資源の見張り）が常駐に入らなかった
+    pf = os.path.join(STATE_DIR, "account_watch.pid"); rf = os.path.join(STATE_DIR, "account_watch.ready"); prep = _WATCH_TRY.get("prep")
+    def release():
+        global _ACCT_MUTEX
+        if nt and globals().get("_ACCT_MUTEX"): ctypes.windll.kernel32.CloseHandle(_ACCT_MUTEX); _ACCT_MUTEX = None
+    if prep:  # 準備中の子がある：周回ごとに 1 回だけ見て，済むまで旧版が mutex を持ったまま見張りを続ける（監査 39-重大3）
+        child, h, end = prep["child"], prep["h"], 0
+        if child.poll() is None and time.time() < prep["end"]:
+            try: ready_ = open(rf).read().strip() == str(child.pid)
+            except OSError: ready_ = False
+            if not ready_: return
+            release(); end = time.time() + 60  # 子は起動を終えて待っている：mutex を渡せば直ちに pid を書く
+        del _WATCH_TRY["prep"]
+    else:
+        try:
+            h = sha_norm(os.path.abspath(__file__))
+            if _WATCH_SRC is None: _WATCH_SRC = h; return
+            if h == _WATCH_SRC: _WATCH_NEW = None; return
+            if h in _WATCH_TRY and time.time() < _WATCH_TRY.get("until", 0): return  # 失敗した版は間を置いて試し直す（計 3 回まで）
+            if _WATCH_NEW != h: _WATCH_NEW = h; return  # 次の周期も同じ指紋なら起動し直す
+            import py_compile; py_compile.compile(os.path.abspath(__file__), doraise=True, cfile=os.path.join(STATE_DIR, "aros_watch_check.pyc"))
+        except Exception: return  # 書き換えの途中・構文の誤りでは旧版のまま動き続ける
+        old_ = _WATCH_TRY.get("child")  # 前の子が終わったと確かめるまで次を起動しない：残った mutex を他の監視の証拠と誤ると監視が 0 本になる（監査 38-重大1）
+        if old_ is not None:
+            try:
+                if old_.poll() is None: old_.kill(); return
+            except Exception: return
+            del _WATCH_TRY["child"]
+        print(f"{now()} コードの更新を検出：起動し直す", file=sys.stderr)
+        env = {k: v for k, v in os.environ.items() if not k == "AROS_SESSION" or not v.startswith("acct-watch-")}; two = nt and _watch_can_wait()
+        if two:
+            env["AROS_WATCH_READY"] = str(os.getpid())
+            try: os.remove(rf)  # 前の子の pid を今の子の準備と誤らない
+            except OSError: pass
+        else: release()
+        argv = [sys.executable] + list(sys.orig_argv[1:]) if hasattr(sys, "orig_argv") else [sys.executable, "-X", "utf8", os.path.abspath(__file__), "account-watch"]
+        base = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0); child = None
+        for fl in ((base | 0x01000000, base) if nt else (0,)):  # タスクのジョブから外す（親の終了で子が終わらない．監査 V15-B3）．ジョブが許さなければ外さずに起動
+            try: child = subprocess.Popen(argv, env=env, cwd=os.getcwd(), close_fds=True, creationflags=fl); break
+            except OSError as e: print(f"{now()} 新しい版を起動できない：{type(e).__name__}: {e}", file=sys.stderr); continue
+        end = time.time() + float(os.environ.get("AROS_RELOAD_WAIT", "900"))  # 12/15：メモリの逼迫で子の起動に 3 分半，12/16 は 295 秒かかり，短い待ちでは旧版に戻った
+        if two and child: _WATCH_TRY["prep"] = {"child": child, "h": h, "end": end}; print(f"{now()} 新しい版（pid {child.pid}）の準備を待つ．済むまで旧版が見張りを続ける", file=sys.stderr); return
     t_log = time.time()
     while child and time.time() < end and child.poll() is None:
         if time.time() - t_log >= 60: t_log = time.time(); print(f"{now()} 新しい版（pid {child.pid}）の起動を待っている（残り {int(end - time.time())} 秒．この間は引き継ぎ・再開の見張りが止まる）", file=sys.stderr)  # 監査 V19-L1
@@ -4826,26 +5258,34 @@ def _watch_reload_if_changed():
                 if child.poll() is None: os._exit(0)
         except OSError: pass
         dead = sent = False; err = ""
-        for _ in range(12):  # 終わったと確かめるまで待つ（最長 2 分）．終了の要求と完了は別で，残った子の mutex を引き継ぎの成立と誤ると監視が 0 本になる（監査 37-重大1）
+        for _ in range(1 if globals().get("_ACCT_MUTEX") else 12):  # mutex を持ったままなら，残った子は害が無いので 1 回だけ試して見張りへ戻る．放した後は，終わったと確かめるまで待つ（最長 2 分）．終了の要求と完了は別で，残った子の mutex を引き継ぎの成立と誤ると監視が 0 本になる（監査 37-重大1）
             try: child.kill(); sent = True
             except Exception as e: err = f"{type(e).__name__}: {e}"
             try: child.wait(10); dead = True; break
             except Exception as e: err = err or f"{type(e).__name__}: {e}"; time.sleep(1)
-        if not dead: print(f"{now()} 起動の途中の子（pid {child.pid}）が終わったと確かめられない：{err}", file=sys.stderr)
+        if not dead: _WATCH_TRY["child"] = child; print(f"{now()} 起動の途中の子（pid {child.pid}）が終わったと確かめられない：{err}", file=sys.stderr)
     _WATCH_TRY[h] = _WATCH_TRY.get(h, 0) + 1; again_ = _WATCH_TRY[h] < 3; gap = 3600 if late else 600  # 時間切れは待つ間（既定 15 分）見張りが止まるので，間を長くとる
     print(f"{now()} 起動し直しを確かめられない：旧版のまま続ける（{'子を起動できない' if child is None else f'子が終了 {rc}' if rc is not None else '子の起動を待つ時間切れ'}．{f'{gap // 60} 分後に試し直す' if again_ else 'この版では試し直さない'}）", file=sys.stderr)
     _WATCH_NEW = None
     if again_: _WATCH_TRY["until"] = time.time() + gap  # 12/26：1 秒で失敗し，理由が残らず，次にファイルが変わるまで旧版が続いた
     else: _WATCH_SRC = h  # 同じ版で繰り返し起動し直さない
-    if nt:
-        _ACCT_MUTEX = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\AROS_account_watch")
-        if ctypes.windll.kernel32.GetLastError() == 183:  # 子か周期の起動が既に動いている
-            if dead: os._exit(0)
-            try: h_ = int(open(pf).read())  # 子の終了を確かめられない時は，mutex が在るだけでは他の監視の証拠にならない．pid の持ち主を確かめ，居なければ自分が続ける（開いた mutex を持つので，後から来た監視は始まらない）
-            except (OSError, ValueError): h_ = 0
-            if h_ and h_ != os.getpid() and not (h_ == child.pid and sent) and _pid_alive(h_): os._exit(0)
-        try: open(pf, "w").write(str(os.getpid()))  # mutex を取り直せた時だけ pid を書き戻す（死んだ子の pid を残さない．監査 V16-1・V17-2）
-        except OSError: pass
+    if nt and not globals().get("_ACCT_MUTEX"): _watch_retake(child, dead, sent, pf)  # 準備の段で失敗した時は放していない（自分の mutex を他の監視と誤らない）
+
+
+def _watch_retake(child, dead, sent, pf):
+    """放した mutex を取り直して旧版の監視を続ける．他の監視が動いていれば自分が終わる（監視を 0 本にしない）．続けると決めれば pid ファイルに自分を書くので，後で動き出した子は，新しい版なら周回を始めず，旧い版なら周回を始めて自分が次の周回の前に終わる"""
+    for _ in range(10):
+        got, e = _watch_mutex()
+        if got != "fail": break
+        time.sleep(1)
+    if got == "other" and dead: os._exit(0)  # 子か周期の起動が既に動いている
+    if got != "got":  # 子の終了を確かめられない時は，mutex が在るだけでは他の監視の証拠にならない．pid の持ち主を確かめ，居なければ自分が続ける
+        try: h_ = int(open(pf).read())
+        except (OSError, ValueError): h_ = 0
+        if h_ and h_ != os.getpid() and not (child is not None and h_ == child.pid and sent) and _pid_alive(h_): os._exit(0)
+    if got == "fail": print(f"{now()} 監視の mutex を作れない（エラー {e}）：他の監視が居ないので続ける．周期の起動が始まれば譲る", file=sys.stderr)
+    try: write_atomic(pf, str(os.getpid()))  # 続けると決めた時だけ pid を書き戻す（死んだ子の pid を残さない．監査 V16-1・V17-2）
+    except OSError: pass
 
 
 def _limited_successor(x, lim=None):
@@ -5040,7 +5480,7 @@ def _last_reply_t(p):
     try:
         with open(p, "rb") as f:
             f.seek(0, 2); f.seek(max(0, f.tell() - 400_000)); L = f.read().decode("utf-8", "replace").splitlines()
-    except OSError: return 0.0
+    except OSError as e: _rd_err(e); return 0.0
     for ln in reversed(L):
         if '"assistant"' not in ln: continue
         try:
@@ -5153,10 +5593,12 @@ def _awaits_user(p):
 
 def _sub_mtime(p, sid):
     """会話の内部エージェント（<sid>/subagents/）の記録の最新の更新時刻．親の記録が静かでも内部エージェントが動いていれば生きている（監査 t29-中2）"""
-    m = 0.0
-    for g in glob.glob(os.path.join(glob.escape(os.path.dirname(p)), sid, "subagents", "*.jsonl")):
+    m = 0.0; d_ = os.path.join(os.path.dirname(p), sid, "subagents")
+    try: L = [os.path.join(d_, f) for f in os.listdir(d_) if f.endswith(".jsonl")]
+    except OSError as e: _rd_err(e); return m  # 一覧を読めないことを「内部エージェントが無い」と区別する
+    for g in L:
         try: m = max(m, os.path.getmtime(g))
-        except OSError: pass
+        except OSError as e: _rd_err(e)
     return m
 
 
@@ -5175,24 +5617,42 @@ def _conv_index(tnow):
         try: mt = os.path.getmtime(p)
         except OSError: continue
         if mt < tnow - 2 * 86400: continue
-        cwd = _jsonl_cwd(p)
+        n = _RD[0]; cwd = _jsonl_cwd(p)
         if cwd: convs.setdefault(rt_(cwd), []).append((mt, sid, p, cwd))
+        elif _RD[0] != n: convs.setdefault(None, []).append((p, _RD[1]))  # 読めなかった記録
     return nf, rt_, convs
 
 
-def _theme_entries(r, nf, rt_, convs):
-    """テーマ r の会話の一覧 [(更新時刻, sid, 記録, cwd)]"""
+def _theme_entries(r, nf, rt_, convs, gone=None):
+    """テーマ r の会話の一覧 [(更新時刻, sid, 記録, cwd)]．gone（退いた会話）を渡すと，このテーマの記録を読めない時に例外を上げる．渡さなければ読めない記録を飛ばす"""
     E = list(convs.get(nf(r), [])); have = {e[1] for e in E}
     # テーマの記録のフォルダの会話は古さで除かない（監査 t29-低4，再監査 R2-05：3 日前の親の子が動いている・担当が 3 日前に止まった時に，最近の別の親だけを見て誤った）．
     # フォルダ名は日本語の名前で衝突するので cwd で照合する（再監査 R03）
-    try:
-        d_ = theme_transcript_dir(r)
-        for q in (glob.glob(os.path.join(glob.escape(d_), "*.jsonl")) if d_ else []):
-            k_ = os.path.basename(q)[:-6].lower()
-            if k_ in have or not UUID_RE.match(k_): continue
-            c_ = _jsonl_cwd(q)
-            if c_ and rt_(c_) == nf(r): E.append((os.path.getmtime(q), k_, q, c_)); have.add(k_)
-    except OSError: pass
+    n = _RD[0]; d_ = theme_transcript_dir(r); bad = {p: e for p, e in convs.get(None, []) if p in _CWD_OF}; shared = any(nf(x) != nf(r) and _slug(x) == _slug(r) for x in _MG_PATHS)  # 別のフォルダの読めない記録は，持ち主が分かるものだけを調べる
+    if gone is not None and _RD[0] != n: raise _RD[1]
+    try: L = os.listdir(d_) if d_ else []
+    except OSError as e:
+        if gone is not None: raise
+        L = []
+    for f in L:
+        k_ = f[:-6].lower(); q = os.path.join(d_, f)
+        if not f.endswith(".jsonl") or k_ in have or not UUID_RE.match(k_): continue
+        try:
+            n = _RD[0]; c_ = _jsonl_cwd(q)
+            if c_ and rt_(c_) == nf(r): E.append((os.path.getmtime(q), k_, q, c_)); have.add(k_); bad.pop(q, None)
+            elif c_: shared = True; bad.pop(q, None)
+            elif _RD[0] != n: bad[q] = _RD[1]
+        except FileNotFoundError: pass
+        except OSError as e: bad[q] = e
+    for q, e in bad.items() if gone is not None else ():
+        # 読めない記録がこのテーマのものか（監査 40-重大2）：前に読めた時の作業フォルダで決める．一度も読めていなければ，別のテーマと共有するフォルダで自分の会話が他に読める時だけ，別のテーマのものとみなす
+        if os.path.basename(q)[:-6].lower() in gone: continue
+        try:
+            n = _RD[0]; mt = max(os.path.getmtime(q), _sub_mtime(q, os.path.basename(q)[:-6]))  # 古い親の内部エージェントだけが動いていることがある（監査 41-重大1）
+            if _RD[0] == n and mt < time.time() - 2 * 86400: continue  # 直前まで動いていた会話ではない
+        except FileNotFoundError: continue
+        except OSError: pass
+        if (rt_(_CWD_OF[q]) == nf(r)) if q in _CWD_OF else not (shared and any(x[1] not in gone for x in E)): raise e
     return E
 
 
@@ -6021,7 +6481,7 @@ def session_start(stdin_text):
     return warn + open(os.path.join(root, "management", "NOW.md"), encoding="utf-8").read()
 
 
-MUTATING = {"register", "pause", "resume", "directive", "migrate", "add", "next", "start", "done", "fail", "infeasible", "defer", "unstall", "supersede", "handoff", "lesson", "approve", "now", "upgrade", "rotate", "doctor", "criteria-reset", "request-approval", "rollback"}
+MUTATING = {"register", "pause", "resume", "directive", "migrate", "add", "next", "start", "done", "fail", "infeasible", "defer", "unstall", "supersede", "handoff", "lesson", "approve", "now", "upgrade", "rotate", "doctor", "criteria-reset", "request-approval", "rollback", "exp", "exp-flag", "replan"}
 
 
 WSL_FAIL_RE = re.compile(r"ERROR_TIMEOUT|CreateInstance|CreateVm|Wsl/Service|0x80070102|0x8007045b")
@@ -6141,14 +6601,14 @@ def main(a):
         r = subprocess.run([sys.executable, "-X", "utf8", os.path.join(root, ".aros", "aros.py")] + sys.argv[1:], env=dict(os.environ, AROS_UPGRADED="1"))
         return r.returncode
     c = db(root); cmd = a[0]; rc = 0
-    need = {"directive": 2, "migrate": 2, "promote": 2, "add": 5, "start": 2, "done": 2, "fail": 3, "infeasible": 3, "defer": 4, "unstall": 3, "supersede": 4, "handoff": 4, "lesson": 6, "approve": 3, "request-approval": 2, "criteria-reset": 3}
+    need = {"directive": 2, "migrate": 2, "promote": 2, "add": 5, "start": 2, "done": 2, "fail": 3, "infeasible": 3, "defer": 4, "unstall": 3, "supersede": 4, "handoff": 4, "lesson": 6, "approve": 3, "request-approval": 2, "criteria-reset": 3, "exp": 7, "exp-flag": 4, "brief": 2, "replan": 2}
     named = {}
-    for k in ("--watch", "--force", "--session", "--claim"):  # 名前つきの引数を位置の引数から除く
+    for k in ("--watch", "--force", "--session", "--claim", "--no-exp", "--task"):  # 名前つきの引数を位置の引数から除く
         if k in a:
             i = a.index(k)
             if i + 1 >= len(a): raise Refuse(f"{k} の値が無い")
             named[k] = a[i + 1]; a = a[:i] + a[i + 2:]
-    caller = caller_session() if cmd in ("start", "done", "fail", "infeasible", "defer") else None
+    caller = caller_session() if cmd in ("start", "done", "fail", "infeasible", "defer", "exp") else None
     if cmd in need and len(a) < need[cmd]: raise Refuse(f"{cmd} の引数が足りない（使い方は aros.py --help）")
     if cmd in ("check", "now", "done", "report", "status", "next") or cmd in MUTATING: stale_scan(c, root)
     if cmd == "add": print(add(c, root, a[1], a[2], a[3], a[4], a[5] if len(a) > 5 else "", named.get("--watch", "")))
@@ -6156,15 +6616,26 @@ def main(a):
     elif cmd == "next":
         r = claim(c, caller_session() or named["--claim"]) if "--claim" in named else (ready(c) or [None])[0]  # 所有者は会話 ID（監査 0.5-1）
         print(json.dumps(dict(r), ensure_ascii=False) if r else "票なし")
+        if not r:
+            for k, w in stagnant(c).items(): print(stag_text(k, w), file=sys.stderr)
     elif cmd == "start": start(c, a[1], caller)
-    elif cmd == "done": ok = done(c, root, a[1], caller, named.get("--force", "")); print("完了" if ok else "不合格"); rc = 0 if ok else 1
-    elif cmd == "fail": fail(c, a[1], a[2], caller, named.get("--force", ""))
+    elif cmd == "done": ok = done(c, root, a[1], caller, named.get("--force", ""), named.get("--no-exp", "")); print("完了" if ok else "不合格"); rc = 0 if ok else 1
+    elif cmd == "fail": fail(c, a[1], a[2], caller, named.get("--force", ""), named.get("--no-exp", ""))
     elif cmd == "infeasible": infeasible(c, a[1], a[2], caller, named.get("--force", "")); print("実行不能として記録")
     elif cmd == "defer": defer(c, a[1], a[2], a[3], caller, named.get("--force", "")); print("保留として記録")
     elif cmd == "drift": d = drift(c, root); print("\n".join("- " + x for x in d) or "逸脱なし"); rc = 1 if d else 0
     elif cmd == "terminal":
         n, rows = terminal(c); print("票の終わり方：" + "，".join(f"{k} {v}" for k, v in n.items()))
         for x in rows: print(f"- #{x['id']} {x['req']} {x['kind']}：{x['title'][:40]}（{x['detail']}）")
+    elif cmd == "family":
+        if len(a) == 2: raise Refuse("family <系統の名> <原理> [既存の系統との違い]")
+        print("登録：" + family_add(c, *a[1:4]) if len(a) > 2 else "\n".join(f"- {r['name']}：{r['principle']}" for r in c.execute("select * from family order by t")) or "登録なし")
+    elif cmd in ("exp", "exp-flag"):
+        print(f"記録 {exp_add(c, root, *a[1:7], a[7] if len(a) > 7 else '', caller, named.get('--task', '')) if cmd == 'exp' else exp_flag(c, root, *a[1:4])}"); w = stag_state(c, a[1])["why"]
+        if w: print(stag_text(a[1], w))
+    elif cmd == "brief":
+        p = brief(c, root, a[1]); print(f"材料：{p}\n経緯を渡さず，内部エージェント research-director にこのファイルのパスだけを渡す（係が無ければ `doctor --fix` で雛形から補う．内部エージェントを使えない時は，別の模型の査読に同じファイルを渡す）．回答は言い換えずに {os.path.join(os.path.dirname(p), 'answer_' + os.path.basename(p)[6:])} へ保存する")
+    elif cmd == "replan": print(replan(c, root, a[1], a[2]) if len(a) > 2 else f"書式を作った：{replan_new(c, root, a[1])}\n埋めてから `replan {a[1]} <この文書>`")
     elif cmd == "criteria-reset": criteria_reset(c, root, a[1], a[2]); print("記録")
     elif cmd == "request-approval":
         aid, sha = request_approval(root, a[1]); print(f"承認の依頼 {aid}（{a[1]} の指紋 {sha[:12]}）．変更の要約とともにユーザーに示し，「{aid} 承認」の発言を得たら `approve {a[1]} \"{aid} 承認\"`")
