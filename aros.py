@@ -485,6 +485,32 @@ def _facts_file(root, req, kind):
     p = os.path.join(d, f"{kind}_{re.sub(r'[^0-9A-Za-z_-]', '_', req)}_{datetime.datetime.now():%Y%m%d_%H%M%S}_{os.urandom(4).hex()}.md"); open(p, "x").close(); return p
 
 
+def _link_text(h):
+    """見出しのリンクを表示の文字に直す．宛先の対になる括弧・<> の囲み・\\ の打ち消し・引用符付きの題を読み飛ばす（監査 45-中2・46-中4）"""
+    def close(i):  # h[i] の「(」に対応する「)」の位置．無ければ -1
+        n, j = 0, i
+        while j < len(h):
+            c = h[j]
+            if c == "\\": j += 2; continue
+            if c == "<" and not h[i + 1:j].strip() or c in "\"'" and h[j - 1] in " \t":
+                k = h.find(">" if c == "<" else c, j + 1)
+                while k > 0 and h[k - 1] == "\\": k = h.find(">" if c == "<" else c, k + 1)
+                if k > 0: j = k + 1; continue
+            n += (c == "(") - (c == ")"); j += 1
+            if n == 0: return j - 1
+        return -1
+    out, i, rx = "", 0, re.compile(r"\[([^\]]*)\]")
+    while i < len(h):
+        m = rx.match(h, i)
+        if not m: out += h[i]; i += 1; continue
+        out += m[1]; i = m.end(); j = close(i) if h[i:i + 1] == "(" else h.find("]", i) if h[i:i + 1] == "[" else -1
+        if j >= 0: i = j + 1
+    return out
+
+
+HTML_TAG = re.compile(r"""</[A-Za-z][A-Za-z0-9-]*\s*>|<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*/?>""")  # CommonMark のタグの構文だけ．「a<b の制約と c>d」は残す（監査 48-中3）
+
+
 def _charter_facts(root):
     """CHARTER から目的・成功条件・範囲外・制約・締切・資源の節だけを抜く．現状の仮説など，他の節は名も載せず数だけ書く（監査 34-中8）"""
     out, on, omit, goal = [], False, 0, False; bar = re.compile("仮説|原因|経緯|現状|解釈|方針|知見|判定(の?結果)?([\\s（(:：].*)?$"); keep = False; cut = 0; code = ""  # cut：除いた小見出しの深さ．それより深い見出しは全て除く（監査 39-中1）
@@ -494,7 +520,7 @@ def _charter_facts(root):
         if code: code = "" if shut(x) else code
         elif f: code = f[1]; code = code if any(shut(y) for y in X[i + 1:]) else ""
         m = None if was or code else re.match(r" {0,3}(#+)\s+(.*)", x); lv = len(m[1]) if m else 0; h = re.sub(r"[ \t]+#+[ \t]*$", "", m[2])if m else ""  # 閉じる #・末尾の空白・強調を除いてから分類する（監査 42-中2）
-        h = re.sub(r"\[([^\]]*)\](\([^)]*\)|\[[^\]]*\])", r"\1", h); h = re.sub(r"[*`\[\]]|~~|(?<!\w)_+|_+(?!\w)", "", h).strip(" \t　")  # 一部分だけの強調・リンクも表示の文字に直す（監査 43-中2）
+        h = _link_text(HTML_TAG.sub("", h)); h = re.sub(r"[*`\[\]]|~~|(?<!\w)_+|_+(?!\w)", "", h).strip(" \t　")  # 一部分だけの強調・リンクも表示の文字に直す（監査 43-中2）
         h = re.sub(r"判定[\s　]+(?=(の[\s　]*)?(基準|方法|条件|指標)[\s　]*($|[（(:：]))", "判定", h)  # 「判定 基準」は成功条件なので残す（監査 43-中1）
         if lv == 1: on = keep = False; cut = 0; continue
         if lv == 2: on = keep = bool(re.search("目的|成功条件|範囲外|制約|締切|資源", h)) and not bar.search(h); cut = 0; goal |= on and "目的" in h; omit += not on
@@ -787,14 +813,29 @@ def terminal(c):  # 終わった票を達成・停滞・実行不能に分けた
 
 def supersede(c, i, j, why):
     """完了判定が仮（exit 1 など）・誤りの票を，正しい判定を持つ同じ要求の票へ置き換える．元の票は superseded にし，
-    元の票に依存する票の依存を新しい票へ付け替える．元の失敗の記録は消さない（check の停滞の集計に残る：置き換えで停滞を隠さない）．"""
+    元の票に依存する票の依存を新しい票へ付け替える．元の失敗の記録は消さない（check の停滞の集計に残る：置き換えで停滞を隠さない）．
+    検査と付け替えは 1 つのトランザクションで行う（途中で落ちても，間に他の処理が依存を変えても，半端な状態を残さない．Codex 69-中2）"""
+    c.execute("begin immediate")
+    try: _supersede(c, i, j, why); c.execute("commit")
+    except BaseException:
+        try: c.execute("rollback")
+        except sqlite3.Error: pass  # 巻き戻しの失敗で元の原因を隠さない
+        raise
+
+
+def _supersede(c, i, j, why):
     r, n = get(c, i), get(c, j)
     if not why.strip(): raise Refuse("置き換えの理由が要る")
     if r["id"] == n["id"]: raise Refuse("同じ票には置き換えられない")
     if r["status"] not in ("ready", "doing", "stale", "stalled", "infeasible", "deferred"): raise Refuse(f"票 {r['id']} は {r['status']}．置き換えられるのは ready・doing・stale・stalled・infeasible・deferred だけ")
     if n["status"] == "superseded": raise Refuse(f"置き換え先の票 {n['id']} 自体が置き換え済み")
     if n["req_id"] != r["req_id"]: raise Refuse(f"置き換え先は同じ要求の票にする（{r['req_id']} と {n['req_id']}）")
-    if r["id"] in json.loads(n["depends"]): raise Refuse(f"置き換え先の票 {n['id']} が元の票に依存している")
+    dep = {t["id"]: json.loads(t["depends"]) for t in c.execute("select id,depends from task").fetchall()}; seen, todo = set(), [n["id"]]
+    while todo:  # 間接の依存も辿る：付け替えると循環し，どの票も着手できなくなる
+        x = todo.pop()
+        if x in seen: continue
+        seen.add(x); todo += dep.get(x, [])
+    if r["id"] in seen: raise Refuse(f"置き換え先の票 {n['id']} が元の票に依存している（間接を含む）")
     cur = c.execute("update task set status='superseded',owner=null,note=?,updated=? where id=? and status=?", (f"→#{n['id']}：{why}", now(), r["id"], r["status"]))
     if cur.rowcount != 1: raise Refuse(f"票 {r['id']} の状態が他の処理で変わった．status で確かめてやり直す")
     for t in c.execute("select id,depends from task").fetchall():
@@ -1055,6 +1096,7 @@ def cfg_warnings():
     if iv is not None and (not _num(iv) or iv < 0): out.append(f"設定の誤り：official_query_s は 0 以上の数で書く（今の値 {iv!r}）．公式の使用率を問い合わせていない")
     if st.get("rc_warn"): out.append(f"設定の誤り：{st['rc_warn']}")
     if IS_BODY and isinstance(st.get("hung"), dict): out += [f"{os.path.basename(k)}：窓が固まっている（{v.get('since')} から．{v.get('why')}）．{HUNG_PROBE_S / 60:.0f} 分ごとに開き直しを試している．続くなら，その窓を閉じて開き直す" for k, v in st["hung"].items()]
+    if IS_BODY and isinstance(st.get("vsstale"), dict): out.append(_stale_msg(st["vsstale"]))
     if IS_BODY and isinstance(st.get("orphans"), dict): out += [f"{k}：{v}（自動の再開が届かない）" for k, v in st["orphans"].items()]
     return out
 
@@ -2032,8 +2074,8 @@ def _title_has(t, name):
     return name in cand
 
 
-def _find_window(name, prefix=""):
-    """題名のフォルダ欄が name で，応答のある VS Code の窓（題名が prefix で始まるもの）．無ければ None"""
+def _find_window(name, prefix="", hung=False):
+    """題名のフォルダ欄が name で，応答のある VS Code の窓（題名が prefix で始まるもの）．無ければ None．hung：応答の無い窓も含める（Codex 66-重大2）"""
     import ctypes
     from ctypes import wintypes
     u = ctypes.windll.user32; found = []
@@ -2041,7 +2083,7 @@ def _find_window(name, prefix=""):
     u.EnumWindows.argtypes = [P, wintypes.LPARAM]; u.IsWindowVisible.argtypes = [wintypes.HWND]; u.IsHungAppWindow.argtypes = [wintypes.HWND]
     u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     def cb(h, _):
-        if u.IsWindowVisible(h) and not u.IsHungAppWindow(h):
+        if u.IsWindowVisible(h) and (hung or not u.IsHungAppWindow(h)):
             b = ctypes.create_unicode_buffer(512); u.GetWindowTextW(h, b, 512)
             if "Visual Studio Code" in b.value and b.value.startswith(prefix) and _title_has(b.value, name): found.append(h)
         return True
@@ -2527,7 +2569,7 @@ def _retire_check(f, retired, idle_s, tnow, kids=None):
     if o.get("status") != "idle": return False, f"状態が idle でない（{o.get('status')}）", i
     js = glob.glob(os.path.join(transcripts_root(), "*", sid + ".jsonl"))
     if len(js) != 1: return False, f"記録が {len(js)} 件", i
-    if not _hidden(js[0], sid, unknown=False): return False, "一覧から隠していない（隠した後に使われた会話を含む）", i
+    if not _hidden(js[0], sid, unknown=False, notices=True): return False, "一覧から隠していない（隠した後に使われた会話を含む）", i
     if tnow - max(os.path.getmtime(js[0]), _sub_mtime(js[0], sid)) < idle_s: return False, "最近の書き込みがある（内部エージェントの記録を含む）", i
     c = _proc_created(pid)
     if not c: return False, "処理が無い", i
@@ -2917,6 +2959,21 @@ def _official_usage(cur):
     except Exception: pass
     cand = [o for o in cand if len(o) > 1 and o["t"] <= time.time() + 60]
     return max(cand, key=lambda o: o["t"]) if cand else None
+
+
+FULL_HOLD_S = 3600.0  # 満杯の値を信じる古さの上限（設計値）：問い合わせは約 5 分おき．失敗が続く間に枠が早く解放されても，これより長くは待たせない
+
+
+def _quota_full(tnow=None):
+    """今のアカウントの枠が使い切られ，新しい会話が応答できない間，その説明を返す．そうでなければ ""．
+    12/27 07:00〜09:17：5 時間枠 100% の間の送信は 1 件も会話にならず，枠が戻ると全て 1 回目で成立した"""
+    tnow = time.time() if tnow is None else tnow
+    try: o = _official_usage(acct_now())
+    except Exception: return ""  # 使用率を読めないことを理由に再開を止めない
+    if not o or tnow - o["t"] > FULL_HOLD_S: return ""
+    for k, n in (("five_hour", "5 時間枠"), ("seven_day", "週の枠")):
+        if k in o and o[k][0] >= 100 and o[k][1] > tnow: return f"{n}が 100%（解除 {datetime.datetime.fromtimestamp(o[k][1]).strftime('%m/%d %H:%M')}）"
+    return ""
 
 
 def _official_live(st, cur, tnow, key, full):
@@ -3826,6 +3883,12 @@ def account_handover(t, wait=None, why="アカウントの切り替え"):
     wait = float(os.environ.get("AROS_ACCT_WAIT", "240")) if wait is None else wait
     if _accepted_from(t["sid"]): return f"{t['sid'][:8]}（{t['cwd']}）：別の票で交代済み（送らない）"
     cwd = t["cwd"]; root = cwd if os.path.exists(pj_path(cwd)) else None
+    try: pf, pw = _preflight(cwd, t["sid"])
+    except Exception as e:  # 窓が止まっているかが分からない：3 回までは送らずに待ち，確かめ続けられなければ送る（確認の不具合で引き継ぎを永久に止めない．Codex 64-重大1）
+        k = _hung_key(cwd); _PF_ERR[k] = _PF_ERR.get(k, 0) + 1; pf, pw = ("busy", "確認の例外") if _PF_ERR[k] <= 3 else ("ok", "")
+        print(f"{now()} 引き継ぎの前の窓の確認で例外（{_PF_ERR[k]} 回目．{'送らずに待つ' if pf != 'ok' else '確認せずに送る'}）：{type(e).__name__}: {e}", file=sys.stderr)
+    else: _PF_ERR.pop(_hung_key(cwd), None)
+    if pf != "ok": return f"{t['sid'][:8]}：未成立（窓が使えない：{pw}）"  # 票を作る前に戻る：死んだ窓へ送ると 1 件 7〜8 分を失う
     tag = "A" + hashlib.sha256(f"{t['sid']}{now()}{os.getpid()}".encode()).hexdigest()[:8]
     me = os.path.join(root, ".aros", "aros.py") if root and os.path.isfile(os.path.join(root, ".aros", "aros.py")) else os.path.abspath(__file__)
     rec = {"tag": tag, "from": t["sid"], "root": root, "t": time.time(), "status": "pending", "aros": me.replace("\\", "/"), "why": why}
@@ -3947,16 +4010,41 @@ def _act_t(p):
     return min(os.path.getmtime(p), last_activity(p))
 
 
-def _hidden(p, sid=None, unknown=True):
+def _only_notices(p, at):
+    """at より後の利用者の行が，背景の処理の完了通知（<task-notification>）と道具の結果・仕組みの行だけか．読んだ範囲が at まで届かない・読めない行がある時は False（開き直したとみなす側へ倒す）"""
+    n = 0
+    try: L = _tail(p, 512 * 1024).split(b"\n")
+    except OSError as e: _rd_err(e); return False
+    for ln in reversed(L):
+        if b'"user"' not in ln and b'"assistant"' not in ln and b'"queued_command"' not in ln: continue
+        try:
+            o = json.loads(ln); a = o.get("attachment") if o.get("type") == "attachment" else None; a = a if isinstance(a, dict) and a.get("type") == "queued_command" else None  # 応答中に送られた発言は user の行にならず，ここに残る
+            if o.get("type") not in ("user", "assistant") and not a: continue
+            t = datetime.datetime.fromisoformat(str(o["timestamp"]).replace("Z", "+00:00")).timestamp()
+            if t <= at + 1: return n > 0
+            if o["type"] == "assistant" or o.get("isMeta") is True: continue
+            u = o.get("toolUseResult")
+            if isinstance(u, dict) and ("answers" in u or "plan" in u): return False  # 質問への回答・計画の承認は利用者の操作（監査 72-6）
+            c = a["prompt"] if a else o["message"]["content"]; c = [{"type": "text", "text": c}] if isinstance(c, str) else c
+            for b in c:
+                if b.get("type") == "tool_result": continue
+                if b.get("type") != "text" or not b["text"].lstrip().startswith("<task-notification>"): return False
+                n += 1
+        except (ValueError, KeyError, AttributeError, TypeError): return False
+    return False
+
+
+def _hidden(p, sid=None, unknown=True, notices=False):
     """一覧から隠した会話か．隠した後に発言があれば，利用者が開き直して使っているので隠れていない（監査 merge20261223-3・7）．
-    会計の行だけが進んだ会話は隠れたまま（12/23 EMS・灯火）．発言を読み取れない時は，unknown=True なら隠れている，False なら更新時刻で決める"""
+    会計の行だけが進んだ会話は隠れたまま（12/23 EMS・灯火）．発言を読み取れない時は，unknown=True なら隠れている，False なら更新時刻で決める．
+    notices=True：隠した後に完了通知へ応答しただけなら隠れたまま（退いた会話の処理の終了の判定だけで使う．最新の選定で使うと，通知への応答を「済ませた」と数えて，止まった別の会話の再開を消す）"""
     at = _archived_at(os.path.dirname(p), sid or os.path.basename(p)[:-6].lower())
     if at is None: return False
     t = _last_talk(p)
     if t is None:
         if unknown: return True
         t = os.path.getmtime(p)
-    return t <= at + 1
+    return t <= at + 1 or notices and _only_notices(p, at)  # （12/28 研究 d8f9a821・0d3ad43b）
 
 
 def _archived_at(sdir, sid):
@@ -4209,7 +4297,7 @@ def _resource_tick(st, log, now_t=None):
             try: jsave(RES_F, {"t": now(), "error": "psutil が無いので資源の見張りは動いていない（pip install psutil）"})  # 黙って返さない（監査 V19-L3）
             except Exception: pass
         return
-    now_t = time.time() if now_t is None else now_t
+    w0 = time.time(); now_t = w0 if now_t is None else now_t
     cpu = psutil.cpu_percent(interval=None); vm = psutil.virtual_memory(); cf = commit_free_gb()
     r = _RES  # 状態はプロセス内に持つ（st は周回ごとにファイルから読み直され，連続回数が残らない）
     was = r.get("cpu_p", False)
@@ -4218,11 +4306,14 @@ def _resource_tick(st, log, now_t=None):
     cpu_p = (r["hot"] >= 2) if not was else not (r["cool"] >= 2)  # ヒステリシス：入るのは 90 % 以上 2 回，出るのは 75 % 未満 2 回（監査 V19-M1）
     mem_p = (cf is not None and cf < MIN_COMMIT_GB) or vm.percent >= float(os.environ.get("AROS_MEM_HOT", "92"))
     since = now_t - r.get("scan_t", -1e9)
-    flip = cpu_p != was or mem_p != r.get("mem_p", False)
-    if since < float(os.environ.get("AROS_RES_SCAN_S", "60")) and not (flip and since >= float(os.environ.get("AROS_RES_MIN_S", "20"))): return  # 反転でも最短間隔は空ける
+    # 利用者が離れている間（既定 10 分入力なし）は，逼迫していても下げる前の優先度へ戻す：通常の優先度の常駐（Defender・OneDrive）が CPU を埋め続けると，それより低い処理は何十分も全く進まない（12/27：試験が 20 分で CPU 0.9 秒）．
+    # 「通常より下」に留めても通常の処理には常に負けるので効かない．入力が戻れば最短間隔を待たずに下げる．入力の時刻を読めなければ操作中とみなす
+    away = os.name == "nt" and cpu_p and _idle_sec() >= float(os.environ.get("AROS_RES_AWAY_S", "600")); back = r.get("away", False) and not away
+    flip = cpu_p != was or mem_p != r.get("mem_p", False) or away != r.get("away", False)
+    if since < float(os.environ.get("AROS_RES_SCAN_S", "60")) and not (flip and (back or since >= float(os.environ.get("AROS_RES_MIN_S", "20")))): return  # 反転でも最短間隔は空ける（利用者が戻った時を除く）
     r["scan_t"] = now_t
     W = os.name == "nt"
-    want = (2 if cpu_p else 1) if W else (19 if cpu_p else 10)
+    want = (0 if away else 2 if cpu_p else 1) if W else (19 if cpu_p else 10)
     me = os.getpid(); n = 0; seen = set()
     info = {}  # 全プロセスを 1 回だけ走査して親子の対応を作る（会話ごとに children(recursive) を呼ぶと 1 回 22 秒かかった．12/16）
     pm = _ppid_map()
@@ -4238,55 +4329,99 @@ def _resource_tick(st, log, now_t=None):
         """累計の CPU 時間（秒）．読めなければ None"""
         try: ct_ = c.cpu_times(); return ct_.user + ct_.system
         except Exception: return None
+    def parent(pid):
+        """親の (pid, 作成時刻)．親が終わっていれば，扱っていた記録（前の走査までに見た親）から探す．分からなければ None"""
+        pp, tc = info[pid][0], ctime(pid)
+        if tc is None: return None
+        if pp in info:
+            tp = ctime(pp)
+            if tp is None or tp <= tc + 1: return tp and (pp, tp)  # 親が子より後にできていれば PID の再利用（例：Outlook の親の PID を後の claude が再利用）
+        return max((k for k in mine if k[0] == pp and k[1] is not None and k[1] <= tc + 1), key=lambda k: k[1], default=None)
     def under_claude(pid):
-        """会話の子孫なら，その会話の直下の子（命令 1 つの木の根）の PID．そうでなければ 0"""
-        chain, k, hop = [pid], info.get(pid, (None,))[0], 0
-        while k and hop < 64:
-            e = info.get(k)
-            if not e: return 0
-            chain.append(k)
-            if e[1] in ("claude.exe", "claude"): break
-            if e[1] in RES_KEEP: return 0  # 利用者のアプリ（VS Code・ブラウザ等）の子孫は触らない（監査 V22-M5）
-            k, hop = e[0], hop + 1
-        else: return 0
-        for c_, p_ in zip(chain, chain[1:]):  # 親が子より後にできていれば PID の再利用（例：Outlook の親の PID を後の claude が再利用）
-            tc, tp = ctime(c_), ctime(p_)
-            if tc is None or tp is None or tp > tc + 1: return 0
-        return chain[-2]
+        """会話の子孫なら，命令 1 つの木の根（会話の直下の子）の (pid, 作成時刻)．そうでなければ None．根が終わっても，残った処理の木は元の根のまま変えない（Codex 58-重大1・中1）．
+        途中の親が終わっていても，扱ったことのある処理とその子は扱い続ける：起動元のシェルだけが先に終わると，下げたまま二度と戻らなかった（Codex 57-重大1）"""
+        k, hop, got = pid, 0, False
+        while k in info and hop < 64:  # 作成時刻を取る前に，名前と PID だけで無関係なものを除く
+            if k in mpid or info[k][1] in ("claude.exe", "claude"): got = True; break
+            k, hop = info[k][0], hop + 1
+        if not got and k not in mpid: return None
+        x, top = pid, None
+        for _ in range(64):
+            kx = (x, ctime(x)); top = home.get(kx) or (kx if kx in mine else top); p = parent(x)
+            if p is None: return top
+            if p[0] not in info or ctime(p[0]) != p[1]: return home.get(p) or top or kx  # 親は終わったが，扱っていた
+            if info[p[0]][1] in ("claude.exe", "claude"): return (x, ctime(x))
+            if info[p[0]][1] in RES_KEEP: return None  # 利用者のアプリ（VS Code・ブラウザ等）の子孫は触らない（監査 V22-M5）
+            x = p[0]
+        return top
     if "mine" not in r:  # 再起動しても下げる前の値を失わない（監査 V22-H1：失うと下げたものを「意図したアイドル」と誤認する）
         try: r["mine"] = {tuple(json.loads(k)): v for k, v in (jload(RES_F + ".mine") or {}).items()}
         except Exception: r["mine"] = {}
+        r["fresh"] = set(r["mine"]); r["saved"] = set(r["mine"])  # 読み直した記録は，前の監視が保存の前に終わっていることがある．実際の段と 1 回ずつ照らす（Codex 53-重大1）
     mine = r["mine"]  # (pid, 作成時刻) → [下げる前の段（触らない印は None）, 今の段]
     base = 1 if W else 10
     # 重さは 1 本ごとでなく命令の木ごとに合算する：短い子が次々に替わる並列の試験・ビルドも重い計算と数える（監査 merge20261223-6）．終わった子の分は最後に見た値を足し込む．
     # 12/23：全ての子をアイドルへ下げたので，常駐（OneDrive・Defender 等）が CPU を埋めている間，受領（takeover）などの短い命令まで何分も動けなかった．短い命令は自分だけの木なので軽いまま
     if "trees" not in r:  # 監視の再起動で合計を失うと，短い子が入れ替わる重い木を通常へ戻す（査読 codex_merge20261223-7）
-        try: r["trees"] = {tuple(k): [a, {tuple(x): y for x, y in m}, n] for k, a, m, n in jload(RES_F + ".trees")}
+        try:
+            L_ = jload(RES_F + ".trees"); r["trees"] = {tuple(k): [a, {tuple(x): y for x, y in m}, n] for k, a, m, n, *_ in L_}; r["ghost"] = {tuple(x) for o in L_ for x in (o[4] if len(o) > 4 else [])}  # 数え済みの印も戻す：失うと，終わった子を二重に数える（監査 59-軽1）
         except Exception: r["trees"] = {}
-    kids_ = {}; T = r["trees"]; cur_ = {}
+    kids_ = {}; T = r["trees"]; cur_ = {}; mpid = {k[0] for k in mine}; home = {k: tk for tk, v in T.items() for k in v[1]}  # home：前の走査までに見た処理 → 木の根
     for pid, (pp, nm, c) in info.items():
-        top_ = under_claude(pid) if pid != me and nm not in RES_KEEP else 0
-        if top_: kids_[pid] = (top_, ctime(top_)); cur_.setdefault(kids_[pid], {})[(pid, ctime(pid))] = cpu_s(c)
-    for tk in [k for k in T if k not in cur_]: del T[tk]
-    for tk, m_ in cur_.items():
-        old_ = T.get(tk) or [0.0, {}, 0]; gone_ = [v or 0 for k, v in old_[1].items() if k not in m_]
-        T[tk] = [old_[0] + sum(gone_), m_, (old_[2] if len(old_) > 2 else 0) + len(gone_)]  # 3 つ目：走査で見えた後に終わった子の数
-    hs_ = float(os.environ.get("AROS_RES_HEAVY_S", "60"))
-    for pid, (pp, nm, c) in info.items():
-        if pid not in kids_: continue
+        top_ = under_claude(pid) if pid != me and nm not in RES_KEEP else None
+        if top_: kids_[pid] = top_; cur_.setdefault(kids_[pid], {})[(pid, ctime(pid))] = cpu_s(c)
+    gh_ = r.get("ghost", set()); r["ghost"] = set()  # 前の走査で終わったと数えた処理．もう 1 回の走査まで 0 秒の構成員として残す：直前に生まれて親子の表に載らなかった子が，次の走査で木を辿れる（Codex 58-重大2）
+    for tk in set(T) | set(cur_):
+        m_ = cur_.get(tk, {}); old_ = T.get(tk) or [0.0, {}, 0]
+        gone_ = {k: v or 0 for k, v in old_[1].items() if k not in m_ and k not in gh_}
+        if not m_ and not gone_: del T[tk]; continue
+        r["ghost"] |= set(gone_)
+        T[tk] = [old_[0] + sum(gone_.values()), {**m_, **dict.fromkeys(gone_, 0.0)}, (old_[2] if len(old_) > 2 else 0) + len(gone_)]  # 3 つ目：走査で見えた後に終わった子の数
+    hs_ = float(os.environ.get("AROS_RES_HEAVY_S", "60")); clock = lambda: now_t + time.time() - w0
+    def depth(pid):
+        k = 0
+        while pid in kids_ and k < 64:
+            p, k = parent(pid), k + 1
+            if p is None or p[0] not in info or ctime(p[0]) != p[1]: break  # 終わった親の PID を子孫が再利用していても回り続けない
+            pid = p[0]
+        return k
+    def born_at(pe, t):
+        """時刻 t に親が居た段の集合．pe[3] は変更の履歴［変える前の段，変える直前の時刻，変えた直後の時刻］．変更の最中は前後の両方"""
+        s, lo = set(), float("-inf")
+        for b, t1, t2 in pe[3] if len(pe) > 3 else []:
+            if lo - 0.02 <= t <= (t1 + 1 if t2 is None else t2): s.add(b)  # t2 が無いのは，変えた直後に監視が終わった記録（予定の保存から変更までは 1 秒以内）
+            lo = t1  # 作成時刻は時計の刻み（最大 16 ミリ秒）だけ実際より早く記録され，遅くはならない：許すのは早い側だけ
+        return s | ({pe[1]} if t >= lo - 0.02 else set())
+    def plan(e, lv):
+        """段を lv へ変える予定を記録する（先に保存し，変えた後に終わりの時刻を入れる）．履歴は 8 件まで．それより前は，居た段が不明（None）とする（Codex 53-重大2）"""
+        if len(e) > 2:
+            h = (e[3] if len(e) > 3 else []) + [[e[1], clock(), None]]
+            if len(h) > 8: h = h[-8:]; h[0] = [None, h[0][1], h[0][2]]
+            e[3:] = [h]
+        e[1] = lv
+    todo = []
+    for pid in sorted(kids_, key=depth):  # 親を先に見る：子が先だと，親の元の値が分からない．作成時刻は同じことがあるので深さで並べる（Codex 51-重大3・52-重大5）
+        pp, nm, c = info[pid]
         key = (pid, ctime(pid)); seen.add(key); t_ = T[kids_[pid]]
         try:
             e = mine.get(key)
             if e is None:
                 lv = _res_level(c.nice(), W)
                 if lv is None or (not W and lv < 0): mine[key] = [None, None]; continue  # 高い優先度を意図して付けたものは触らない
-                pe = mine.get((pp, ctime(pp))) if pp in info else None
-                plv = pe[1] if pe and pe[1] is not None else None
-                if plv is None and pp in info and info[pp][1] not in ("claude.exe", "claude"):
+                pe = mine.get(parent(pid))
+                known = bool(pe) and pe[1] is not None; plv = None
+                if not known and pp in info and info[pp][1] not in ("claude.exe", "claude"):
                     try: plv = _res_level(info[pp][2].nice(), W)
                     except Exception: plv = None
                 e0 = lv if (lv <= base or plv is None or lv > plv) else base  # 親から継いだ低さ（逼迫中に生まれた子）は意図でない：戻す上限は通常より下（監査 V22-H1）
+                if known: e0 = pe[0] if lv in born_at(pe, key[1]) else lv  # 生まれた時の親の段と同じなら継いだもの：元の値は親の元の値．違えば自分で選んだもの（自己監査 51・Codex 52-重大2〜4）
                 e = mine[key] = [e0, lv, 0]
+            elif key in r.get("fresh", ()):
+                lv = _res_level(c.nice(), W); r["fresh"].discard(key)
+                if e[0] is not None and lv is not None and lv != e[1]:
+                    if len(e) > 3 and e[3] and e[3][-1][2] is None and e[3][-1][0] == lv: e[3].pop()  # 予定だけで終わり，変わっていない
+                    elif len(e) > 2: e[3:] = [[[None, clock(), clock()]]]  # いつ変わったか分からない：これより前に居た段は全て不明とする（Codex 54-重大1）
+                    e[1] = lv
             if e[0] is None: continue
             hv = t_[1][key] is None or t_[2] >= RES_CHURN or t_[0] + sum(v or 0 for v in t_[1].values()) >= hs_  # 読めないものは従来どおり下げる
             if len(e) < 3:  # 0.5.9 までの記録：最初に見た時に I/O を低にしていた．軽いものは通常へ戻す（監査 merge20261223-6）
@@ -4298,16 +4433,31 @@ def _resource_tick(st, log, now_t=None):
                 if W and hasattr(psutil, "IOPRIO_LOW"):
                     try:
                         if c.ionice() == psutil.IOPRIO_NORMAL: c.ionice(psutil.IOPRIO_LOW)
-                        e[2:] = [1]
+                        e[2:3] = [1]
                     except Exception: pass  # I/O の失敗で優先度の調整を諦めない（監査 V22-H2）
             d = max(e[0], want) if hv else e[0]  # 下げる前より高くはしない（意図したアイドルを上げない）
-            if d != e[1]: c.nice(_res_value(d, W)); e[1] = d; n += 1
+            if d != e[1]: todo.append((key, c, e, d))
         except Exception: continue  # 一時的な失敗は次の走査で再び試す（永久に対象外にしない．監査 V22-H2）
-    for k in [k for k in mine if k not in seen]: del mine[k]  # 終わったプロセスを忘れる
-    try: jsave(RES_F + ".trees", [[list(k), v[0], [[list(x), y] for x, y in v[1].items()], v[2]] for k, v in T.items()])
+    dead_ = {k for k in mine if k not in seen and not (k[0] in info and ctime(k[0]) in (None, k[1]))}  # 終わったプロセス（生きているものは，一時的に確かめられなくても元の値を残す）
+    for k in dead_ & r.get("dead", set()): del mine[k]  # 2 回続けて居なければ忘れる：1 回目は，直前に生まれた子が次の走査で親の元の値を知るために残す（Codex 58-重大2）
+    r["dead"] = dead_
+    def keep():
+        try: jsave(RES_F + ".mine", {json.dumps(list(k)): v for k, v in mine.items()}); r["saved"] = set(mine); return True
+        except Exception: return False
+    undo = {k: (e[1], e[3:]) for k, c, e, d in todo}
+    for k, c, e, d in todo: plan(e, d)
+    kept = not todo or keep()  # 下げる前の値と変更の予定を，変える前に保存する：途中で監視が終わっても失わない（Codex 51-重大5・53-重大1・55-重大2）
+    if not kept and not r.get("keep_ng"): log.append("優先度の元の値を保存できないので，保存できるまで，新しく見た会話の子のプロセスの優先度を変えない")
+    r["keep_ng"] = not kept
+    for k, c, e, d in todo:
+        try:
+            if k not in r["saved"]: raise OSError("元の値が未保存")  # 元の値を失うと，再起動の後に戻せない．保存済みのものは保存に失敗した回も変える（Codex 54-重大2・55-重大1）
+            t1 = clock(); c.nice(_res_value(d, W)); n += 1
+            if len(e) > 3: e[3][-1][1:] = [t1, clock()]  # 予定の時刻でなく，実際に変えた前後の時刻（Codex 56-重大1）
+        except Exception: e[1], e[3:] = undo[k]  # 次の走査で再び試す
+    try: jsave(RES_F + ".trees", [[list(k), v[0], [[list(x), y] for x, y in v[1].items()], v[2], [list(x) for x in v[1] if x in r["ghost"]]] for k, v in T.items()])
     except Exception: pass
-    try: jsave(RES_F + ".mine", {json.dumps(list(k)): v for k, v in mine.items()})
-    except Exception: pass
+    keep()
     if mem_p and not r.get("mem_p"):
         top = []
         for p in psutil.process_iter(["name", "memory_info"]):
@@ -4317,10 +4467,11 @@ def _resource_tick(st, log, now_t=None):
         for k, v in top: agg[k] = agg.get(k, 0) + v
         tops = "，".join(f"{k} {v / 2 ** 30:.1f} GB" for k, v in sorted(agg.items(), key=lambda x: -x[1])[:4])
         log.append(f"メモリの逼迫（コミットの余裕 {cf if cf is None else round(cf, 1)} GB，物理 {vm.percent:.0f} %）：{tops}"); r["mem_top"] = tops
-    if cpu_p != was: log.append(f"CPU の逼迫{'：会話の子のプロセスをアイドルの優先度へ下げた' if cpu_p else 'が解けた：下げる前の優先度（上限は通常より下）へ戻した'}（{cpu:.0f} %）")
-    r.update(cpu_p=cpu_p, mem_p=mem_p)
+    if cpu_p != was: log.append(f"CPU の逼迫{'が解けた：会話の子のプロセスを通常より下の優先度にした（元がそれより低いものは元の値）' if not cpu_p else '：利用者の入力が無いので，会話の子のプロセスは元の優先度にした' if away else '：会話の子のプロセスをアイドルの優先度へ下げた'}（{cpu:.0f} %）")
+    if cpu_p and was and away != r.get("away", False): log.append("CPU の逼迫の間：" + ("利用者の入力が無いので，会話の子のプロセスを下げる前の優先度へ戻した" if away else "利用者の入力が戻ったので，会話の子のプロセスをアイドルの優先度へ下げた"))
+    r.update(cpu_p=cpu_p, mem_p=mem_p, away=away)
     try: jsave(RES_F, {"t": now(), "cpu_pct": cpu, "mem_pct": vm.percent, "commit_free_gb": None if cf is None else round(cf, 2), "min_commit_gb": MIN_COMMIT_GB,
-                       "cpu_pressure": cpu_p, "mem_pressure": mem_p, "lowered_now": n, "children": len(seen), "mem_top": r.get("mem_top") if mem_p else None,
+                       "cpu_pressure": cpu_p, "user_away": away, "mem_pressure": mem_p, "lowered_now": n, "children": len(seen), "mem_top": r.get("mem_top") if mem_p else None,
                        "scan_s": round(time.time() - (now_t if now_t > 1e9 else time.time()), 1), "error": r.get("error")})
     except Exception: pass
 
@@ -4407,6 +4558,39 @@ def _watch_holder():
     c = _proc_created(h); return 0 if c and (not c[0].startswith("py") or c[1] > mt + 2) else h  # 終わった監視の pid を別の処理が使っている
 
 
+def _watch_claim(free=False):
+    """監視の権利証（pid ファイル）を自分の名にし，直前の持ち主の pid を返す（居なければ 0，錠を取れなければ None）．読み取りと書き込みはファイルの錠で直列にする：mutex は Windows のセッションごとなので，別のセッションとの同時の起動を防げない（監査 45-重大1）．free＝生きている他の持ち主が居れば書かない"""
+    p = os.path.join(STATE_DIR, "account_watch.pid"); end = time.time() + 30
+    try: import msvcrt
+    except ImportError: msvcrt = None
+    with open(p + ".lock", "a+b") as f:
+        while msvcrt:
+            try: f.seek(0); msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1); break
+            except OSError:
+                if time.time() > end: return None
+                time.sleep(0.1)
+        try:
+            prev = _watch_holder()
+            if not (free and prev and prev != os.getpid()): write_atomic(p, str(os.getpid()))
+            return prev
+        finally:
+            if msvcrt: f.seek(0); msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+_WATCH_RUN = []
+
+
+def _watch_run():
+    """周回の実行権を取る．取れたら（既に持っていても）True．ファイルの錠を監視が終わるまで持ち続け，処理が死ねば OS が外す：引き継ぎの途中の監視が死んで pid ファイルから前の持ち主の名が消えても，周回中の監視と重ならない（監査 46-重大1）"""
+    if _WATCH_RUN or os.name != "nt": return True
+    import msvcrt
+    try: f = open(os.path.join(STATE_DIR, "account_watch.run"), "a+b")
+    except OSError: return False
+    try: f.seek(0); msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError: f.close(); return False
+    _WATCH_RUN.append(f); return True
+
+
 def account_watch(once=False, interval=None):
     """常駐の監視（LLM を使わない．~/.claude.json と記録の更新時刻を読むだけ）．多重起動しない"""
     interval = float(os.environ.get("AROS_ACCT_INTERVAL", "15")) if interval is None else interval
@@ -4416,10 +4600,11 @@ def account_watch(once=False, interval=None):
             lf = _watch_log()
             sys.stdout = sys.stdout or lf; sys.stderr = sys.stderr or lf; print(f"{now()} 起動 pid {os.getpid()}", file=sys.stderr)
         os.environ["AROS_SESSION"] = f"acct-watch-{os.getpid()}"  # 継承した他の名乗りを使わない（1be5ee3c）  # 画面の錠の所有者を区別する（監査 V11-L1）
+        take = False  # 旧い監視からの引き継ぎの時だけ，生きている持ち主の権利証を書き換える
         if os.name == "nt":  # 多重起動の防止は名前つきの mutex（pid の再利用・同時起動に強い．監査 V11-M5）
             import ctypes
             global _ACCT_MUTEX
-            par = os.environ.pop("AROS_WATCH_READY", None); end = time.time() + 1800
+            par = os.environ.pop("AROS_WATCH_READY", None); take = bool(par); end = time.time() + 1800
             if par:  # 旧い監視からの引き継ぎ：起動を終えたことを知らせ，旧い監視が mutex を放すのを待つ（監査 39-重大3）
                 _watch_reload_if_changed()  # 待つ間にファイルが変わっても気付けるよう，指紋の基準を先に取る
                 write_atomic(os.path.join(STATE_DIR, "account_watch.ready"), str(os.getpid()))
@@ -4435,10 +4620,12 @@ def account_watch(once=False, interval=None):
                 if _ACCT_MUTEX: ctypes.windll.kernel32.CloseHandle(_ACCT_MUTEX); _ACCT_MUTEX = None
                 if not _pid_alive(int(par)): par = None  # 旧い監視が居ないのに mutex が在る：もう 1 回だけ確かめ，他の監視なら譲る
                 time.sleep(0.5)
-        prev = _watch_holder(); write_atomic(os.path.join(STATE_DIR, "account_watch.pid"), str(os.getpid())); end = time.time() + 1800
-        while prev and prev != os.getpid() and _pid_alive(prev) and time.time() < end:  # 前の持ち主は，次の周回の前に pid ファイルを読んで終わる．それまで周回を始めない．固まっていれば 30 分で始める（動き出しても周回の前に終わる）
+        prev = _watch_claim(free=not take); end = time.time() + 1800
+        if prev is None: print(f"{now()} 監視の権利証の錠を取れない：始めない", file=sys.stderr); return "権利証の錠を取れない"
+        if not take and prev and prev != os.getpid(): return "既に動いている"  # 別の Windows セッションの監視（監査 46-中3）
+        while (prev and prev != os.getpid() and _pid_alive(prev) or not _watch_run()) and time.time() < end:  # 前の持ち主は，次の周回の前に pid ファイルを読んで終わる．それまで周回を始めない．固まっていれば 30 分で始める（動き出しても周回の前に終わる）
             time.sleep(0.5)
-            if _watch_holder() not in (0, os.getpid()): return "旧い監視が見張りを続けている"  # 旧い監視が続けると決めて書き戻した
+            if _watch_holder() not in (0, os.getpid()): return "別の監視が見張りを続けている"  # 旧い監視が続けると決めて書き戻したか，3 本目に替わった
         try:
             if not _raise_self(): print(f"{now()} 監視の優先度を通常に上げられない", file=sys.stderr)
         except Exception as e: print(f"{now()} 監視の優先度を通常に上げられない：{type(e).__name__}: {e}", file=sys.stderr)
@@ -4450,8 +4637,10 @@ def account_watch(once=False, interval=None):
             hd = _watch_holder()
             if hd and hd != os.getpid(): print(f"{now()} 別の監視（pid {hd}）が始まった：終わる", file=sys.stderr); return "別の監視へ替わった"
             if not hd:  # 書いた監視が終わっている・ファイルが無い：権利証を戻す
-                try: write_atomic(os.path.join(STATE_DIR, "account_watch.pid"), str(os.getpid()))
-                except OSError: pass
+                try: hd = _watch_claim(free=True)
+                except OSError: hd = 0
+                if hd and hd != os.getpid(): print(f"{now()} 別の監視（pid {hd}）が始まった：終わる", file=sys.stderr); return "別の監視へ替わった"
+                if hd is None and not _watch_run(): time.sleep(interval); continue  # 権利証も実行権も確かめられない間は周回しない（監査 46-中1）
         lap = [("", time.monotonic())]; tk = lambda n: lap.append((n, time.monotonic()))
         try:
             try: st = jload(ACCT_F) if os.path.exists(ACCT_F) else {}  # 毎回読み直す（手動の実行と状態を共有する．監査 V11-H1）
@@ -4470,24 +4659,27 @@ def account_watch(once=False, interval=None):
             except Exception as e: log.append(f"5 時間枠の配分で例外：{type(e).__name__}: {e}")
             tk("配分")
             if not once:
+                try: _stale_tick(st, log)  # 保管庫を握る古い本体（届け出 a92b5048）．送信する全ての段より前に見る
+                except Exception as e: log.append(f"保管庫を握る古い本体の見張りで例外：{type(e).__name__}: {e}")
                 try: _main_gone_tick(st, log)  # 本体が消えて閉じた全テーマの窓と会話を戻す（届け出 d4994b32）．切り替えの段は 435 秒かかった実績があるので，その前に見る
                 except Exception as e: log.append(f"VS Code の本体の見張りで例外：{type(e).__name__}: {e}")
                 tk("本体")
-            _account_tick(st, log)
-            tk("切り替え")
-            try: _rc_tick(st, log)  # 票 19：アカウントに応じて Remote Control を切り替える
-            except Exception as e: log.append(f"Remote Control の切り替えの見張りで例外：{type(e).__name__}: {e}")
             if not once:
-                try: _crash_tick(st, log)  # 落ちた窓を，その窓へ送る処理より先に開き直す
+                try: _crash_tick(st, log)  # 落ちた窓を，その窓へ送る全ての段（切り替えを含む）より先に開き直す
                 except Exception as e: log.append(f"{now()} 落ちた窓の見張りで例外：{type(e).__name__}: {e}")
                 try: _hung_tick(st, log)
                 except Exception as e: log.append(f"固まった窓の見張りで例外：{type(e).__name__}: {e}")
                 tk("落ちた窓")
-            _limit_tick(st, log)
+            _account_tick(st, log)
+            tk("切り替え")
+            try: _rc_tick(st, log)  # 票 19：アカウントに応じて Remote Control を切り替える
+            except Exception as e: log.append(f"Remote Control の切り替えの見張りで例外：{type(e).__name__}: {e}")
+            _limit_tick(st, log); _pf_flush(st, log)
             tk("再開")
             if not once:
                 try: _orphan_tick(st, log)  # 票 29：作業票があるのに会話が止まったテーマを再開する
                 except Exception as e: log.append(f"{now()} 孤立したテーマの見張りで例外：{type(e).__name__}: {e}")
+                _pf_flush(st, log)
                 tk("孤立")
             if not once:
                 try: _reserve_tick(st, log)  # 票 16：切断中の交代の予約を画面の復帰で実行
@@ -4562,6 +4754,11 @@ def _hang_dialogs():
     return [(h, b, t, own) for h, b, t, own, n in _vs_dialogs() if n == 3]
 
 
+def _dead_dialogs():
+    """窓を止めているダイアログの全て（応答待ちと，画面の処理が落ちたもの）．形は _hang_dialogs と同じ"""
+    return _hang_dialogs() + [(h, b, t, _owner_hwnd(h)) for h, b, t in _crash_dialogs()]
+
+
 def _reopen_btn(bt):
     """ボタンの一覧 [(ボタン, 名前)] から開き直しのボタン．ちょうど 1 つの時だけ返す"""
     ro = [c for c, n in bt if re.match(r"(Reopen|再度開く|もう一度開く)(\([A-Z]\))?$", n)]
@@ -4623,12 +4820,32 @@ def _press_button(h):
     return bool(u.PostMessageW(h, 0x00F5, 0, 0))  # BM_CLICK
 
 
-def _press_until_gone(h, b, dlgs):
-    """ダイアログ h が一覧 dlgs() から消えるまでボタン b を押す．消えたかを返す"""
-    _press_button(b); end = time.time() + 15
+def _click_real(h, b):
+    """ダイアログ h のボタン b の中央を実際のマウスで押し，カーソルを元へ戻す．押す点に b が見えていなければ押さない（他の窓を押さない）"""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.WinDLL("user32"); r = wintypes.RECT(); c = wintypes.POINT()
+    u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]; u.WindowFromPoint.argtypes = [wintypes.POINT]; u.WindowFromPoint.restype = wintypes.HWND
+    if not u.GetWindowRect(b, ctypes.byref(r)) or r.right <= r.left or not u.GetCursorPos(ctypes.byref(c)): return False
+    x, y = (r.left + r.right) // 2, (r.top + r.bottom) // 2
+    if _fg_hwnd() != h or u.WindowFromPoint(wintypes.POINT(x, y)) != b: return False
+    try:
+        if not u.SetCursorPos(x, y) or u.WindowFromPoint(wintypes.POINT(x, y)) != b: return False
+        u.mouse_event(2, 0, 0, 0, 0); u.mouse_event(4, 0, 0, 0, 0); _mark_own(); time.sleep(0.2); return True
+    finally:  # 押した後に利用者がマウスを動かしていれば戻さない（Codex 67-中2）．拡大率の丸めで 1〜2 画素ずれて読める分は許す
+        p = wintypes.POINT()
+        if u.GetCursorPos(ctypes.byref(p)) and abs(p.x - x) <= 2 and abs(p.y - y) <= 2: u.SetCursorPos(c.x, c.y)
+
+
+def _press_until_gone(h, b, dlgs, still=None):
+    """ダイアログ h が一覧 dlgs() から消えるまでボタン b を押す．消えたかを返す．still：前面化と実際のクリックをしてよいか（無ければ通知だけ）"""
+    _press_button(b); end = time.time() + 15; n = 1
     nxt = time.time() + 5  # 12/19 実物：1 回目の押下では 15 秒たっても消えず，2 回目で開き直った．同じダイアログが残る間だけ 5 秒ごとに押し直す（最大 3 回）
     while time.time() < end and any(x[0] == h and x[1] == b for x in dlgs()):
-        if time.time() >= nxt: _press_button(b); nxt = time.time() + 5
+        if time.time() >= nxt:  # BM_CLICK はダイアログがアクティブでなければ失敗し得る（Microsoft の BM_CLICK の仕様．12/28 灯火の窓は 7 回とも効かず，実際のクリックで開いた）：2 回目は前面にしてから，3 回目は実際のマウスで押す
+            n += 1; hard = still and _hwnd_alive(h) and still() and (_fg_hwnd() == h or _force_fg(h))
+            if not (hard and n >= 3 and still() and _click_real(h, b)): _press_button(b)
+            nxt = time.time() + 5
         time.sleep(0.5)
     return not any(x[0] == h for x in dlgs())
 
@@ -4654,18 +4871,58 @@ def _exthost_mark():
     return m if seen else None
 
 
-def _exthost_pids(folder):
-    """フォルダ folder の窓の拡張ホストの PID の集合（分からなければ空）．会話の拡張の記録（cwd: フォルダ,）がある windowN の renderer.log の最後の起動の行から取る（監査 hang-M4：別の窓の終了を再読み込みの証拠と取り違えない）"""
-    want = ("cwd: " + os.path.normcase(os.path.abspath(str(folder))) + ",").lower(); out = set()
-    for p in sorted(_main_logs(), key=lambda x: os.path.getmtime(x) if os.path.exists(x) else 0)[-2:]:  # 今と直前の起動だけ
+def _win_folder(w, memo):
+    """VS Code の記録のフォルダ windowN が開いているフォルダ（_norm_folder の形）．分からなければ None．
+    拡張ホストは始まった直後に作業領域の番号を exthost.log へ書き，番号からフォルダが決まる（12/28 の実記録 22 窓の全てにあった．会話の拡張の cwd: の行は会話が始まるまで無く，最大で数分遅れる．監査 72-重大1）"""
+    import urllib.parse
+    with open(os.path.join(w, "exthost", "exthost.log"), "rb") as f: m = re.findall(rb"acquiring lock for [^\r\n]*workspaceStorage[\\/]+([0-9a-f]{32})", f.read())  # 起動の行だけ：別の作業領域に触れた行を取り違えない（監査 b74-低1．実記録 28 窓の全てがこの形）
+    if not m: return None
+    k = m[-1].decode()
+    if k not in memo:
+        try: u = jload(os.path.join(os.environ.get("APPDATA", ""), "Code", "User", "workspaceStorage", k, "workspace.json")).get("folder") or ""
+        except (OSError, ValueError): u = ""
+        memo[k] = _norm_folder(urllib.parse.unquote(u[8:])) if u.startswith("file:///") else None
+    return memo[k]
+
+
+def _exthost_hist(folder, runs=2):
+    """フォルダ folder を開いた窓ごとの，最後に始まった拡張ホスト [(main.log, 開始の時刻の文字列, PID)]．閉じた窓の記録も含む．
+    窓のフォルダは作業領域の番号で決め，番号が無い窓だけ会話の拡張の記録（cwd: フォルダ,）で決める（監査 hang-M4：別の窓の終了を再読み込みの証拠と取り違えない）"""
+    want = ("cwd: " + os.path.normcase(os.path.abspath(str(folder))) + ",").lower(); me = _norm_folder(str(folder)); out = []; memo = {}
+    for p in sorted(_main_logs(), key=lambda x: os.path.getmtime(x) if os.path.exists(x) else 0)[-runs:]:  # 今と直前の起動だけ
         for w in glob.glob(os.path.join(glob.escape(os.path.dirname(p)), "window*")):
+            try: at = _win_folder(w, memo)
+            except OSError: at = None
+            if at and at != me: continue
             try:
-                with open(os.path.join(w, "exthost", "Anthropic.claude-code", "Claude VSCode.log"), "rb") as f: t = f.read().decode("utf-8", "replace")
-                if want not in t.replace("\\\\", "\\").replace("/", "\\").lower(): continue
-                with open(os.path.join(w, "renderer.log"), "rb") as f: m = re.findall(rb"Started local extension host with pid (\d+)", f.read())
+                if not at:
+                    with open(os.path.join(w, "exthost", "Anthropic.claude-code", "Claude VSCode.log"), "rb") as f: t = f.read().decode("utf-8", "replace")
+                    if want not in t.replace("\\\\", "\\").replace("/", "\\").lower(): continue
+                with open(os.path.join(w, "renderer.log"), "rb") as f: m = re.findall(rb"^(?:(\d{4}-\d\d-\d\d [\d:.]+) )?.*?Started local extension host with pid (\d+)", f.read(), re.M)
             except OSError: continue
-            if m: out.add(m[-1])
+            if m: out.append((p, m[-1][0], m[-1][1]))
     return out
+
+
+def _exthost_pids(folder, runs=2):
+    """フォルダ folder の窓の拡張ホストの PID の集合（分からなければ空）"""
+    return {x[2] for x in _exthost_hist(folder, runs)}
+
+
+_EXIT_CODE_RE = re.compile(rb"^(?:(\d{4}-\d\d-\d\d [\d:.]+) )?.*?[Ee]xtension host with pid (\d+) exited with code: (\d+)", re.M)
+
+
+def _host_crashed(folder):
+    """フォルダの窓の拡張ホストが落ちたままか．最後に始まった窓だけを見て（閉じた窓の古い記録を今の窓と取り違えない），0 以外の終了が記録されている時だけ落ちたとみなす．
+    普通に閉じた窓の終了は 0．終了の行が無い時は断定しない（12/28 の実記録．監査 72-重大1：開き直した窓を再読み込みし続け，引き継ぎが送られなかった）"""
+    H = _exthost_hist(folder, 1)
+    if not H: return False
+    t = max(x[1] for x in H); H = [x for x in H if x[1] == t]
+    ex = {}
+    with open(H[0][0], "rb") as f:
+        for at, p, c in _EXIT_CODE_RE.findall(f.read()):
+            if at >= t: ex.setdefault(p, c)  # 開始より前の終了は同じ番号を使った前の処理のもの（12/28 に 2 件），2 つ目以後の終了は後の処理のもの．番号の処理が今あるかは見ない：終わった後に別の処理が同じ番号を使う（監査 b74-中2）
+    return all(ex.get(x[2], b"0") != b"0" for x in H)
 
 
 def _exthost_exited(mark, pids=()):
@@ -4706,37 +4963,169 @@ def _win_hung(h):
     return bool(u.IsHungAppWindow(h))
 
 
-def _hang_reopen(h, nm, still, mark=None, pids=()):
+def _new_host(folder, old):
+    """フォルダの窓で，old に無い拡張ホストが動いているか．落ちた窓は拡張ホストが先に終わっていて，同じ窓のまま開き直ると終了の行が出ない．old が空（元の番号が分からない）なら確かめられないので False"""
+    try:
+        import psutil
+        return bool(old) and any(psutil.pid_exists(int(p)) for p in _exthost_pids(folder, 1) - set(old))
+    except Exception: return False  # 読めない回は確かめられていないだけ：呼び出し元が待って読み直す
+
+
+def _reloaded(folder, mark, pids):
+    """窓の再読み込みが起きたか：元の拡張ホストの終了の記録か，元に無い拡張ホストの開始．既に落ちていた窓では終了の行が出ない（12/28 灯火：再読み込みは効いたのに「確かめられない」と判定した）"""
+    return bool(mark and _exthost_exited(mark, pids)) or bool(folder and _new_host(folder, pids))
+
+
+def _press_reload(folder, mark, pids, nm):
+    """前面の VS Code の窓を再読み込みし，起きたことを確かめられれば True．打つ直前に，前面が nm の窓であることと利用者の入力が無いことを確かめ，違えば打たずに None（監査 b74-中1：呼び出し元の確認の後に記録を読む間に，入力や窓の切り替えが始まる）"""
+    t = _fg_title()
+    if "Visual Studio Code" not in t or not _title_has(t, nm) or _idle_s() < 5: return None
+    import ctypes
+    u = ctypes.windll.user32
+    for k in (0x11, 0x12, 0x10): u.keybd_event(k, 0, 0, 0)
+    u.keybd_event(0x7B, 0, 0, 0); u.keybd_event(0x7B, 0, 2, 0)   # Ctrl+Alt+Shift+F12：workbench.action.reloadWindow（拡張ホストに依らず効く．窓の描画が固まっていると効かない）
+    for k in (0x10, 0x12, 0x11): u.keybd_event(k, 0, 2, 0)
+    _mark_own()
+    end = time.time() + float(os.environ.get("AROS_RELOAD_PROOF_S", "45"))  # 設計値：越えても _hang_reopen が 60 秒まで見続ける
+    while mark is not None and time.time() < end:
+        if _reloaded(folder, mark, pids): return True
+        time.sleep(1.0)
+    return False
+
+
+def _hang_reopen(h, nm, still, mark=None, pids=(), folder=None):
     """固まった窓 h を，VS Code 自身の応答待ちのダイアログの Reopen で開き直す（未保存の編集は VS Code が復元する）．返り値 (状態, 説明)．
     ok 使える／busy 利用者か会話の動きがあり判定していない／alive ダイアログが出ず窓は応答している（固まったと断定しない）／hung 開き直せない／gone Reopen は押したが新しい窓がまだ出ない．
     still：前面化と押下の直前に，利用者の入力と窓の会話の動きが無いことを確かめる関数．mark・pids：待つ間に遅れて再読み込みが起きたかも見る．
     12/25 の実験（描画の処理を凍結した使い捨ての窓）：通知から 17.9 秒でダイアログが出て，押して約 5 秒で新しい窓になった．メモリ不足の下では遅れるので 60 秒ずつ待つ"""
+    if folder and not pids:  # 開き直す前の拡張ホスト：開き直した後の新しいものと見分ける（全ての経路で共通．Codex 69-中1）
+        try: pids = _exthost_pids(folder, 1)
+        except Exception: pids = ()  # 番号が分からなくても開き直しは試す
     if _fg_hwnd() != h:  # 隠れた窓には応答待ちの検知が働かない
         if not still(): return "busy", "利用者か会話の動きがあるので前面にしない"  # 入力中の文字が VS Code へ入る（監査 hang-M2）
         _force_fg(h)
     end = time.time() + 60; i = 0; d = None
     while time.time() < end:
-        d = next((x for x in _hang_dialogs() if x[3] == h), None)
+        d = next((x for x in _dead_dialogs() if x[3] == h), None)
         if d: break
-        if mark and _exthost_exited(mark, pids): return "ok", "遅れて再読み込みが起きた"
+        if mark and _reloaded(folder, mark, pids): return "ok", "遅れて再読み込みが起きた"
         _poke(h, i); i += 1; time.sleep(1.0)
     if not d: return ("hung", "応答待ちのダイアログが出ない") if _win_hung(h) else ("alive", "窓は応答しているが，再読み込みを確かめられない")
     if not still(): return "busy", "利用者か会話の動きがあるので開き直さない"
     mk = _exthost_mark()
-    if not _press_until_gone(d[0], d[1], _hang_dialogs): return "hung", "Reopen を押してもダイアログが残る"
+    if not _press_until_gone(d[0], d[1], _dead_dialogs, still): return "hung", "Reopen を押してもダイアログが残る"
     end = time.time() + 60
     while time.time() < end:
         n = _find_window(nm)
-        if n and (n != h or mk and _exthost_exited(mk, pids)): return "ok", "固まった窓を開き直した"  # 実験では別の窓になった．同じ窓のままなら拡張ホストの終了で確かめる
+        if n and (n != h or mk and _exthost_exited(mk, pids) or folder and _new_host(folder, pids)): return "ok", "固まった窓を開き直した"  # 実験では別の窓になった．同じ窓のままなら拡張ホストの終了か，新しい拡張ホストの開始で確かめる
         time.sleep(1.0)
     return "gone", "Reopen の後に新しい窓が出ない"
+
+
+# ---------- 引き継ぎの前の窓の確認（届け出 8bb50c45：12/28 04:47 に仮想メモリの不足で窓の描画が落ち，切り替えの引き継ぎが死んだ 4 窓へ 1866 秒送り続けた．knowledge/DECISIONS/20261228_handover_preflight.md） ----------
+_TROUBLE_RE = re.compile(rb"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \[error\] CodeWindow: (?:detected unresponsive|renderer process gone)", re.M)
+TROUBLE_S = 3600.0  # 設計値：12/28 は落ちてから 31 分後もダイアログが残っていた．その約 2 倍
+_PF_ERR = {}  # 確認が続けて例外になった回数 {テーマ: 回数}
+_PF_OK, _PF_HUNG = {}, []  # 使えると確かめた時に見えていた最後の異常の時刻 {テーマ: epoch}（確かめる間に起きた新しい異常は，次に確かめる．Codex 64-中1）／固まっていると分かった窓（監視が _pf_flush で記録する）
+
+
+def _win_trouble():
+    """今の VS Code の記録で，窓の描画が落ちた・応答しなくなった最後の時刻（無ければ 0）．どの窓かは記録に無い"""
+    try:
+        p = max(_main_logs(), key=os.path.getmtime)
+        with open(p, "rb") as f: m = _TROUBLE_RE.findall(f.read())
+        return datetime.datetime.strptime(m[-1].decode(), "%Y-%m-%d %H:%M:%S").timestamp() + 1 if m else 0
+    except (OSError, ValueError): return 0
+
+
+PANE_MIN_GB = 1.0  # コミットの余裕がこれ未満なら窓を触らない．12/28 の実測：0.3〜0.8 GB では再読み込みの 8 回とも欄が白いままで，1.0 GB（12:28 テレメトリ）と 3.9 GB では動いた
+
+
+def _commit_free_gb():
+    """コミットの余裕（GB）．測れなければ None"""
+    if os.name != "nt": return None
+    try:
+        import ctypes
+        class M(ctypes.Structure): _fields_ = [("n", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(x, ctypes.c_ulonglong) for x in ("tp", "ap", "tpf", "apf", "tv", "av", "ae")]
+        m = M(); m.n = ctypes.sizeof(m)
+        return m.apf / 2 ** 30 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) else None
+    except Exception: return None
+
+
+def _mem_short():
+    g = _commit_free_gb(); return g is not None and g < float(os.environ.get("AROS_PANE_MIN_GB", PANE_MIN_GB))
+
+
+def _preflight(folder, frm):
+    """引き継ぎの指示文を送る前に，フォルダの窓が使えるかを確かめ，止まっていれば開き直す．返り値 (状態, 説明)．ok 以外は送らない．
+    止まっている証拠：ダイアログが出ている／その窓の拡張ホストが落ちたまま（_host_crashed）．どちらも無く，直近に描画の異常が記録されていれば，前面にして応答を確かめる（前面にするまでダイアログが出ない窓があった）"""
+    if os.environ.get("AROS_NO_OPEN") or os.name != "nt": return "ok", ""
+    nm = os.path.basename(str(folder).rstrip("/\\")); k = _hung_key(folder); t = time.time(); errs = []
+    def ev(f, d=False):  # 材料は 1 つずつ調べる：どれかを読めなくても，残りの材料が示す停止を見落とさない（Codex 69-重大1）
+        try: return f()
+        except Exception as e: errs.append(e); return d
+    if _mem_short(): return "busy", f"仮想メモリの余裕が {PANE_MIN_GB:.0f} GB 未満で，開いても欄が動かない"
+    h = ev(lambda: _find_window(nm, hung=True) if _vscode_folder_unique(folder) else None, None)
+    if not h and not errs: return "ok", ""  # 窓が無い・決められない：これまでどおり focus_folder に任せる
+    def host_dead(): return _host_crashed(folder)
+    def proof(): return any([ev(lambda: bool(h) and _win_hung(h)), ev(lambda: bool(h) and any(x[3] == h for x in _dead_dialogs())), ev(host_dead)])  # 全て調べる（途中で打ち切らない）
+    dead = proof()
+    try:  # 復旧までの全てを同じ保護に入れる（Codex 67-重大1）
+        tr = ev(_win_trouble, 0)
+        if errs and not dead: raise errs[0]  # 止まっているかを確かめきれない：呼び出し元の回数の扱いに任せる
+        if not h: return "busy", "拡張ホストが終わっていて，窓を調べられない"
+        if not dead and not (t - tr < TROUBLE_S and tr > _PF_OK.get(k, 0)): return "ok", ""
+        last = _folder_last(folder, frm); still = lambda: _idle_s() >= 5 and _folder_last(folder, frm) <= last
+        if t - last < 60 or not still(): return ("busy", "窓が止まっているが，利用者か会話の動きがある") if dead else ("ok", "")
+        return _preflight_check(folder, frm, h, nm, k, tr, dead, still, lambda: ev(host_dead, None))
+    except Exception as e:  # 止まっていると分かっている窓へは，復旧の例外が何回続いても送らない（Codex 66-重大1）
+        if not (dead or proof()): raise
+        print(f"{now()} 止まった窓の復旧で例外（送らずに待つ）：{type(e).__name__}: {e}", file=sys.stderr); return "busy", f"止まった窓の復旧で例外：{type(e).__name__}"
+
+
+def _preflight_check(folder, frm, h, nm, k, tr, dead, still, host_dead=lambda: False):
+    if gui_acquire(f"AROS 引き継ぎの前に窓を確かめる（{nm}）", minutes=5) is False: return ("busy", "窓が止まっているが，画面が使用中") if dead else ("ok", "")  # 止まっていると分かっている窓へは送らない（Codex 64-重大1）
+    try:
+        with _keep_input():
+            state, why = _hang_reopen(h, nm, still, None, (), folder)
+            hd = host_dead() if state == "alive" else False  # None＝読めない
+            if hd is None and dead: state, why = "busy", "止まっていた窓の拡張ホストを確かめ直せない"  # 送らずに待つ（監査 72-中1）
+            elif hd:  # 窓は応答するが拡張ホストが落ちたまま：送っても会話にならない（12/28 灯火 12:44）．再読み込みで始め直す
+                pids = _exthost_pids(folder, 1)
+                if not still() or not focus_folder(folder)[0] or "Visual Studio Code" not in _fg_title() or not _title_has(_fg_title(), nm): state, why = "busy", "拡張ホストが落ちているが，前面にできない"
+                elif not still(): state, why = "busy", "拡張ホストが落ちているが，利用者か会話の動きがある"  # 前面化は最長 90 秒かかり，その間に入力が始まる（監査 72-中2）
+                else:
+                    done = _press_reload(folder, _exthost_mark() or {}, pids, nm)
+                    state, why = ("ok", "落ちた拡張ホストを再読み込みで始め直した") if done else ("busy", "拡張ホストが落ちているが，利用者の操作が始まった" if done is None else "再読み込みしても拡張ホストが始まらない")
+            if state == "ok" and not (still() and focus_folder(folder)[0] and _window_ready(nm, float(os.environ.get("AROS_RELOAD_WAIT", "90")))): state, why = "gone", why + "が，まだ使えない"
+    finally: gui_release()
+    if state == "hung": _PF_HUNG.append((folder, frm, h, why))
+    elif state in ("ok", "alive"): _PF_OK[k] = tr; return "ok", why
+    return state, why  # 確かめる途中の busy も送らない：待つ間に止まったと分かっていることがある（Codex 65-重大2）．利用者の操作が続くだけなら，次の回は確かめる前に ok で戻る
+
+
+def _pf_held(m, o):
+    """結果 m が「窓が使えないので送らなかった」なら True．送っていないので，呼び出し元は試行の回数に数えない（数えると，窓が直る前に上限を使い切り，直った後も再開しない．Codex 65-重大1）．
+    次に試す時刻を o["pf_next"] に置く：60 秒おき，4 回目から倍にして 30 分まで延ばす（確かめるたびに最長 2 分ほど監視を占めるため）"""
+    if "：未成立（窓が使えない" not in m: o.pop("pfn", None); o.pop("pf_next", None); return False
+    if "仮想メモリの余裕" in m: o["pf_next"] = time.time() + 300; return True  # 画面を使わない確認なので間隔を延ばさない：余裕が戻った時を逃さない
+    o["pfn"] = o.get("pfn", 0) + 1; o["pf_next"] = time.time() + min(60 * 2 ** min(max(o["pfn"] - 3, 0), 5), 1800); return True
+
+
+def _pf_flush(st, log):
+    """引き継ぎの前の確認で固まっていた窓を記録し，そのテーマへの送信を控える"""
+    for x in list(_PF_HUNG):
+        try: _hung_note(st, *x, log); _PF_HUNG.remove(x)
+        except Exception as e: log.append(f"{now()} 固まった窓の記録で例外（次の周回でやり直す）：{type(e).__name__}: {e}")  # 記録できるまで残す（Codex 64-中2）
+    del _PF_HUNG[:-20]
 
 
 def _hung_key(folder): return os.path.normcase(os.path.abspath(str(folder)))
 
 
 def _hung_hold(st, folder):
-    """固まった窓のテーマへ送るのを控えるか．窓が替わるか，次に試す時刻になれば送る（固まったと誤っても送信は止まり続けない）"""
+    """固まった窓のテーマへ送るのを控えるか．窓が替わるか，次に試す時刻になれば送る（固まったと誤っても送信は止まり続けない）．保管庫を握る古い本体がある間は，どのテーマへも送らない"""
+    if st.get("vsstale"): return True
     o = (st.get("hung") or {}).get(_hung_key(folder)) if folder else None
     return bool(o) and time.time() < o.get("next", 0) and _hwnd_alive(o.get("hwnd"))
 
@@ -4781,8 +5170,22 @@ def _code_windows():
     return out
 
 
-def _code_main():
-    """窓を見ずに，VS Code の本体 [PID, 作成時刻] を処理の一覧から決める．無ければ None．親も Code.exe のもの・役割つきの子・拡張のサーバを除き，残りで最も古いもの（後から起動した 2 つ目の実行は，窓を開く依頼を渡して終わるだけ）"""
+def _code_mains():
+    """窓を見ずに，VS Code の本体の [PID, 作成時刻] の一覧を処理の一覧から決める．親も Code.exe のもの・役割つきの子・拡張のサーバを除く．最も古いものと，画面・描画の子を持つもの（別の --user-data-dir の本体．監査 45-中1）を返す：窓を開く依頼を渡して終わるだけの 2 つ目の実行は，その子を持たない（監査 46-重大3）"""
+    def body(pid):
+        for c in C:
+            if par.get(c) != pid: continue
+            try:
+                if any(re.match(r"--type=(gpu-process|renderer|utility)$", x) for x in C[c].cmdline()[1:]): return True
+            except psutil.Error: pass
+        return False
+    import psutil
+    C, par, out = _code_roots()
+    return [[pid, t] for i, (t, pid, _) in enumerate(sorted(out)) if i == 0 or body(pid)]
+
+
+def _code_roots():
+    """(Code.exe の処理 {PID: 処理}, 親の表, 本体の候補 [(作成時刻, PID, 引数)])．候補は親が Code.exe でなく，役割つきの子でも拡張のサーバでもないもの"""
     import psutil
     C = {p.info["pid"]: p for p in psutil.process_iter(["pid", "name"]) if (p.info["name"] or "").lower() == "code.exe"}; par = _ppid_map(); out = []
     for pid, p in C.items():
@@ -4791,15 +5194,123 @@ def _code_main():
         except psutil.Error: continue
         try: node = p.environ().get("ELECTRON_RUN_AS_NODE")  # 拡張のサーバの印．利用者が .js を開いた本体と，引数の形では区別できない（監査 44-中1）
         except (psutil.Error, OSError): node = any(re.search(r"[\\/]extensions[\\/]", x) for x in a[1:2])
-        if a and not node and not any(x.startswith("--type=") for x in a[1:]): out.append([t, pid])
-    return min(out)[::-1] if out else None
+        if a and not node and not any(x.startswith("--type=") for x in a[1:]): out.append((t, pid, a))
+    return C, par, out
 
 
-def _proc_gone(pid, ct):
-    """作成時刻が ct の処理 pid がもう無いか．調べられない時は「在る」とみなす（誤って復旧を始めない）"""
+# ---------- 窓の無い古い本体が保管庫を握り，Claude の欄が全窓で白くなる障害（届け出 a92b5048：12/28 01:39〜02:15．効果の無い再読み込みと送信を繰り返した） ----------
+# 設計：knowledge/DECISIONS/20261228_stale_main.md
+STALE_AGE_S = 120.0    # 起動からこの秒数は数えない（窓を開く依頼を渡して終わる実行・起動の途中の本体）
+STALE_LOOK_S = 60.0    # 処理の一覧を見る間隔
+STALE_ASK_S = 300.0    # 持ち主を問い合わせ直す間隔（CPU 100% の実測で 1 回 3〜120 秒．周回を止めないよう背景の糸で行う）
+STALE_FREE_S = 1800.0  # 古い本体が消えても，見えている本体が替わらなければ欄は戻らなかった（12/28）．替わらないまま過ぎたら，通常の送信へ戻して確かめる
+_STALE = {"look": 0.0, "ask": 0.0, "busy": False, "got": None}
+
+
+def _lock_holders(files):
+    """files を開いている処理 {PID: 作成時刻}（Restart Manager．読み取りだけ）．調べられなければ OSError"""
+    import ctypes
+    from ctypes import wintypes as w
+    class UP(ctypes.Structure): _fields_ = [("pid", w.DWORD), ("t", w.FILETIME)]
+    class PI(ctypes.Structure): _fields_ = [("p", UP), ("app", w.WCHAR * 256), ("svc", w.WCHAR * 64), ("typ", ctypes.c_int), ("st", w.ULONG), ("ts", w.DWORD), ("rs", w.BOOL)]
+    r = ctypes.WinDLL("rstrtmgr"); s = w.DWORD(); e = r.RmStartSession(ctypes.byref(s), 0, ctypes.create_unicode_buffer(33))
+    if e: raise OSError(f"RmStartSession {e}")
+    try:
+        e = r.RmRegisterResources(s, len(files), (w.LPCWSTR * len(files))(*files), 0, None, 0, None)
+        if e: raise OSError(f"RmRegisterResources {e}")
+        n = w.UINT(32); need = w.UINT(); b = (PI * 32)(); e = r.RmGetList(s, ctypes.byref(need), ctypes.byref(n), b, ctypes.byref(w.DWORD()))
+        if e: raise OSError(f"RmGetList {e}")
+        return {b[i].p.pid: ((b[i].p.t.dwHighDateTime << 32) + b[i].p.t.dwLowDateTime) / 1e7 - 11644473600 for i in range(n.value)}
+    finally: r.RmEndSession(s)
+
+
+def _default_profile(a):
+    """引数 a の本体が既定の保管庫（%APPDATA%/Code）を使うか．--user-data-dir で既定の場所を明示した起動も含む（Codex 60-中2）"""
+    v = next((x.split("=", 1)[1] if "=" in x else a[i + 1] if i + 1 < len(a) else "" for i, x in enumerate(a) if x.split("=", 1)[0] == "--user-data-dir"), None)
+    f = lambda q: os.path.normcase(os.path.realpath(q))
+    return not v or f(v.strip('"')) == f(os.path.join(os.environ.get("APPDATA", ""), "Code"))
+
+
+def _stale_cands():
+    """(窓の無い本体 [[PID, 作成時刻]], 見えている本体 [[PID, 作成時刻]])．別のプロファイルの本体は保管庫が違うので除く"""
+    vis = {pid for _, pid in _code_windows()}; R = [(pid, t) for t, pid, a in _code_roots()[2] if _default_profile(a)]
+    return [[p, t] for p, t in R if p not in vis and time.time() - t > STALE_AGE_S], [[p, t] for p, t in R if p in vis]
+
+
+def _stale_ask(cands):
+    """cands のうち，本人かその子孫が保管庫の LOCK を開いているものの一覧．持ち主の本体を決められなければ OSError（空の答えは「解放された」と読まれる）"""
+    D = os.path.join(os.environ.get("APPDATA", ""), "Code"); fs = [f for f in (os.path.join(D, "Local Storage", "leveldb", "LOCK"), os.path.join(D, "Service Worker", "Database", "LOCK")) if os.path.exists(f)]
+    if not fs: return []
+    H = _lock_holders(fs); C, par, out = _code_roots(); ids = {c[0] for c in cands}; roots = ids | {p for _, p, _ in out}; hit, lost = set(), []  # 親子の表は問い合わせの後に取る：問い合わせは数分かかり，その間に生まれた持ち主を前の表では辿れない（Codex 61-重大1）
+    for h, ct in H.items():
+        q, seen = h, set()
+        while q and q not in roots and q not in seen: seen.add(q); q = par.get(q)
+        if _proc_gone(h, ct, 0.01) or q not in roots and (h in C or h not in par): lost.append(h)  # 終わった・親が先に消えた持ち主．VS Code でない処理（ウイルス対策など）は数えない
+        elif q in ids: hit.add(q)
+    if lost and not hit: raise OSError(f"持ち主 {lost} の本体を決められない")
+    return [c for c in cands if c[0] in hit]
+
+
+def _stale_say(msg):
+    """欄が全窓で白い間はどの会話も知らせられないので，画面に 1 回だけ出す（前面を奪わない）"""
+    import ctypes
+    threading.Thread(target=lambda: ctypes.windll.user32.MessageBoxW(None, msg, "AROS：VS Code の障害", 0x30 | 0x40000), daemon=True).start()
+
+
+def _stale_tick(st, log):
+    """窓の無い古い本体が保管庫を握っていると確かめたら，全テーマへの送信と再読み込みを止めて知らせる（_hung_hold が見る）．処理は終わらせない：未保存の編集を持ち得る"""
+    if os.environ.get("AROS_NO_OPEN") or os.name != "nt": return
+    t = time.time(); o = st.get("vsstale"); got, _STALE["got"] = _STALE["got"], None
+    def end(why): del st["vsstale"]; jsave(ACCT_F, st); log.append(f"保管庫を握っていた古い VS Code の本体（PID {o['old'][0]}）：{why}ので送信を再開する")
+    if o:
+        gone = _proc_gone(*o["old"]); b0 = o.get("live")
+        if got and o["old"] in got[0] and got[1]: o["live"] = got[1]  # 握られていると確かめた時に開いていた本体は白い．確かめる前に替えると，解放の後の開き直しまで白いと数える（Codex 61-中1）
+        if gone and not (got and o["old"] not in got[0]) and "freed" not in o and o.get("seen"): o["live"] = o["seen"]  # 解放を確かめないまま古い本体が終わった：生きている間に開いた本体も白い
+        if o.get("live") != b0: jsave(ACCT_F, st)
+        if gone or got and o["old"] not in got[0]: free = True  # 本体が残っても，握っていた子だけが終われば解ける（Codex 60-重大1）
+        else: free = "freed" in o and got is None  # 問い合わせの答えが無い周回は，前の判断のまま
+        if free != ("freed" in o):
+            if free: o["freed"] = t
+            else: del o["freed"]
+            jsave(ACCT_F, st)
+        if free:
+            if not o.get("live") or all(_proc_gone(*b) for b in o["live"]): return end("解けた後に VS Code が開き直された")
+            if t - o["freed"] > STALE_FREE_S: return end(f"解けてから {STALE_FREE_S / 60:.0f} 分たった")
+            if gone: return
+    if t - _STALE["look"] >= STALE_LOOK_S:
+        _STALE["look"] = t; cands, live = _stale_cands()
+        if o:
+            if any(b[0] == o["old"][0] for b in live): return end("窓が現れた")
+            if "freed" not in o and live and live != o.get("seen"): o["seen"] = live; _STALE["ask"] = 0.0; jsave(ACCT_F, st)  # 開き直された：間隔を待たずに問い合わせ直す
+            cands = [o["old"]]
+        if cands and (live or o) and not _STALE["busy"] and t - _STALE["ask"] >= STALE_ASK_S:
+            _STALE.update(ask=t, busy=True)
+            def ask():
+                try:
+                    r = _stale_ask(cands)
+                    if r or not o or not _proc_gone(*o["old"]): _STALE["got"] = (r, live)  # live：問い合わせを始めた時に見えていた本体．古い本体が途中で終わった時の「持ち主なし」は，生きている間に解放された証拠にならない
+                except Exception as e: print(f"{now()} 保管庫の持ち主を調べられない：{type(e).__name__}: {e}", file=sys.stderr)
+                finally: _STALE["busy"] = False
+            try: threading.Thread(target=ask, daemon=True).start()
+            except Exception as e:  # 仮想メモリの不足では糸を作れない（RuntimeError）．busy を残すと二度と問い合わせず，控えが解けない（Codex 63-中1）
+                _STALE["busy"] = False; print(f"{now()} 保管庫の持ち主の問い合わせを始められない（次の間隔でやり直す）：{type(e).__name__}: {e}", file=sys.stderr)
+    if o or not got or not got[0]: return
+    cands, live = _stale_cands(); old = next((c for c in got[0] if c in cands), None)  # 問い合わせの間に変わり得るので，今の一覧と照らす
+    if old and live:
+        o = st["vsstale"] = {"old": old, "live": got[1], "seen": live, "since": now()}; jsave(ACCT_F, st)
+        if live != got[1]: _STALE["ask"] = 0.0  # 問い合わせの間に開き直された（Codex 62-重大1）
+        log.append(f"窓の無い古い VS Code の本体（PID {old[0]}）が保管庫を握っている：Claude の欄が白くなるので，全テーマへの送信を控える"); _stale_say(_stale_msg(o))
+
+
+def _stale_msg(o):
+    return f"窓の無い古い VS Code の本体（PID {o['old'][0]}）が保管庫を握り，Claude の欄が全ての窓で白くなる．直し方：作業を保存して VS Code の窓を全て閉じ，タスク マネージャーで残った Code.exe を終わらせ，VS Code を開き直す．それまで AROS は自動の送信を控える（{o['since']} から）"
+
+
+def _proc_gone(pid, ct, tol=2.0):
+    """作成時刻が ct の処理 pid がもう無いか（tol：同じ処理とみなす時刻の差の秒）．調べられない時は「在る」とみなす（誤って復旧を始めない）"""
     try: import psutil
     except ImportError: return False
-    try: return abs(psutil.Process(int(pid)).create_time() - ct) > 2
+    try: return abs(psutil.Process(int(pid)).create_time() - ct) > tol
     except psutil.NoSuchProcess: return True
     except Exception: return False
 
@@ -4838,17 +5349,26 @@ def _main_gone_tick(st, log, tnow=None):
     if not isinstance(Q, dict): Q = st["vsgone"] = {}
     L = st["vslost"] if isinstance(st.get("vslost"), dict) else {}  # 消失を数えたが，戻す対象をまだ調べていないテーマ
     # 既知の本体の消失は，窓・テーマの一覧・会話の索引より先に数えて残す：どれを読めなくても落下の回数を落とさない（監査 37・38-重大2）
-    dead = {(o["pid"], o["ct"]): _proc_gone(o["pid"], o["ct"]) for o in M.values()}; H = [t for t in st.get("vsmain_hist", []) if tnow - t < 3600]
+    seen_ = []  # [PID, 作成時刻, 消えたか]．同じ本体の生死は 1 周に 1 回だけ調べ，2 つの記録にあっても 1 回と数える（監査 46-中2）
+    def gone_(pid, ct):
+        for p_, c_, g_ in seen_:
+            if p_ == pid and abs(c_ - ct) < 2: return g_
+        seen_.append([pid, ct, bool(_proc_gone(pid, ct))]); return seen_[-1][2]
+    H = [t for t in st.get("vsmain_hist", []) if tnow - t < 3600]
     if len(H) != len(st.get("vsmain_hist", [])): st["vsmain_hist"] = H; dirty = True
-    lost = {k: M.pop(k) for k, o in list(M.items()) if dead[(o["pid"], o["ct"])]}
-    lw = st.get("vsloose"); fell = isinstance(lw, list) and len(lw) == 2 and _proc_gone(*lw)  # 窓の一覧を読めない間に見つけた，テーマの分からない本体（監査 43-重大3）
-    if fell: del st["vsloose"]
+    lost = {k: M.pop(k) for k, o in list(M.items()) if gone_(o["pid"], o["ct"])}
+    lw = st.get("vsloose") or []; lw = [lw] if lw and not isinstance(lw[0], list) else lw  # テーマの分からない本体の一覧（監査 43-重大3・45）．0.5.12 は 1 つだけを持つ
+    loose = [b for b in lw if not gone_(*b)]; fell = len(loose) < len(lw); st["vsloose"] = loose
+    if not loose: del st["vsloose"]
+    def keep_(bs):
+        new = [b for b in bs if b[0] not in {x[0] for x in loose}]; loose.extend(new)
+        if new: st["vsloose"] = loose
+        return bool(new)
     if lost or fell:
-        H.append(tnow); _MG_HOLD = len(H) > MG_LOOP_N; st["vsmain_hist"] = H; L.update({k: dict(o, t=tnow) for k, o in lost.items()}); st["vslost"] = L; jsave(ACCT_F, st)
+        H.extend([tnow] * sum(g_ for *_, g_ in seen_)); _MG_HOLD = len(H) > MG_LOOP_N; st["vsmain_hist"] = H; L.update({k: dict(o, t=tnow) for k, o in lost.items()}); st["vslost"] = L; jsave(ACCT_F, st)
     try: wins = _code_windows()
     except Exception:  # 窓を読めない間も，新しい本体を処理の一覧から覚え，次の消失を数える．テーマとの対応と復旧は，窓を読めるまで待つ
-        b = _code_main()
-        if b and b != st.get("vsloose"): st["vsloose"] = b; jsave(ACCT_F, st)
+        if keep_(_code_mains()): jsave(ACCT_F, st)
         raise
     pids = {pid for _, pid in wins}; made = {}
     for pid in pids:
@@ -4876,8 +5396,11 @@ def _main_gone_tick(st, log, tnow=None):
         if tnow - o["closed_t"] > (120 if o["pid"] in pids else MG_CLOSE_S): del M[k]; dirty = True
     for k, (r, pid) in here.items():
         if k not in M: M[k] = {"root": r, "pid": pid, "ct": made[pid], "seen": tnow}; dirty = True
-    lw = st.get("vsloose")
-    if lw and any(o["pid"] == lw[0] for o in M.values()): del st["vsloose"]; dirty = True  # テーマに結び付けて覚えるまでは消さない（監査 44-中2）
+    bound = {o["pid"] for o in M.values()}
+    if _MG_DB and keep_([pid, ct] for pid, ct in made.items() if pid not in bound): dirty = True  # テーマの一覧を一度も読めていなくても，本体の消失を数える（監査 45-重大2）
+    if any(b[0] in bound for b in loose):  # テーマに結び付けて覚えるまでは消さない（監査 44-中2）
+        loose[:] = [b for b in loose if b[0] not in bound]; dirty = True
+        if not loose: del st["vsloose"]
     idx = gone = None
     if L:
         if dirty: jsave(ACCT_F, st)  # 消失の回数・対象と，新しい本体の観測は，復旧の対象を調べる前に残す．調べる処理が落ち続けても回数は正しく増え，次の周回で続きから調べる（監査 37-重大2）
@@ -4902,7 +5425,7 @@ def _main_gone_tick(st, log, tnow=None):
         if Q and not st.get("vsgone_stop"): st["vsgone_stop"] = now(); jsave(ACCT_F, st); log.append(f"VS Code の本体が 1 時間に {len(H)} 回消えた：自動の復旧を止める（1 時間の回数が {MG_LOOP_N} 回以下に戻れば続ける）")
         return
     if st.pop("vsgone_stop", None): jsave(ACCT_F, st)
-    if not rec_on: return
+    if not rec_on or st.get("vsstale"): return  # 保管庫が握られている間は，窓を開いても欄が白い（届け出 a92b5048）
     due = sorted((k for k, o in Q.items() if tnow >= o["next"]), key=lambda k: (not _prio(Q[k]["root"]), Q[k]["t"], k))
     if not due: return
     if idx is None: idx, gone = _conv_index(tnow), _rot_retired()
@@ -4912,10 +5435,10 @@ def _main_gone_tick(st, log, tnow=None):
         o = Q[k]; w = here.get(k)
         try: x = _theme_conv(o["root"], idx, gone)
         except Exception as e:
-            if tnow - o["t"] > MG_TTL_S: drop(k, f"会話を調べられないまま期限（6 時間）を過ぎた（{type(e).__name__}）")
+            if tnow - max(o["t"], o.get("held", 0)) > MG_TTL_S: drop(k, f"会話を調べられないまま期限（6 時間）を過ぎた（{type(e).__name__}）")
             else: o["next"] = tnow + MG_RETRY_S; o["why"] = f"{type(e).__name__}: {e}"[:300]; jsave(ACCT_F, st)
             continue
-        if tnow - o["t"] > MG_TTL_S: drop(k, "期限（6 時間）を過ぎたので列から外す"); continue
+        if tnow - max(o["t"], o.get("held", 0)) > MG_TTL_S: drop(k, "期限（6 時間）を過ぎたので列から外す"); continue
         if o["n"] >= MG_TRIES: drop(k, f"{MG_TRIES} 回試して成立しなかった（最後：{o.get('why', '')}）．作業票があれば孤立の見張りが続ける"); continue
         if not x: drop(k, "稼働中の会話が無い"); continue
         if w and tnow - made[w[1]] < MG_GRACE_S: continue  # 新しい本体が立ち上がる途中
@@ -4934,13 +5457,16 @@ def _main_gone_tick(st, log, tnow=None):
         else:
             why = orphan_resume(x, MG_WHY); ok_ = any(m in why for m in ("：成立．", "交代済み", "受領済み", "続けている", "送り直す）"))
         if ok_: drop(k, why)
-        else: o["why"] = why[:300]; o["next"] = time.time() + MG_RETRY_S; jsave(ACCT_F, st); log.append(f"{os.path.basename(k)} の復旧（{o['n']} 回目）は未成立：{why}")
+        else:
+            o["why"] = why[:300]; o["next"] = time.time() + MG_RETRY_S; n_ = o["n"]
+            if _pf_held(why, o): o["n"] -= 1; o["next"] = o["pf_next"]; o["held"] = tnow  # 窓が使えずに送れない間は，期限を最後の保留から数える（作業票の無いテーマは孤立の見張りが拾わない．Codex 67-中1）
+            jsave(ACCT_F, st); log.append(f"{os.path.basename(k)} の復旧（{n_} 回目）は未成立：{why}")
         return
 
 
 def _hung_tick(st, log):
     """固まっていると記録した窓の開き直しを試す．開き直せたか窓が替わっていれば記録を消し，届かなかった票を 1 回だけ送り直しの対象へ戻す"""
-    if os.environ.get("AROS_NO_OPEN") or os.name != "nt": return
+    if os.environ.get("AROS_NO_OPEN") or os.name != "nt" or st.get("vsstale"): return  # 保管庫が握られている間は，開き直しても欄が白い（届け出 a92b5048）
     _rearm_due(st, log)
     for k, o in list((st.get("hung") or {}).items()):
         nm = os.path.basename(str(o["folder"]).rstrip("/\\")); back = None; t = time.time()
@@ -4958,7 +5484,7 @@ def _hung_tick(st, log):
             if gui_acquire(f"AROS 固まった窓を開き直す（{nm}）", minutes=5) is False: continue
             try:
                 o["probe"] = t + HUNG_PROBE_S; jsave(ACCT_F, st)  # 保存の失敗でも錠を放す（監査 26-中9）
-                with _keep_input(): state, why = _hang_reopen(o["hwnd"], nm, lambda: _idle_s() >= 5 and _folder_last(o["folder"], o.get("frm")) <= last)
+                with _keep_input(): state, why = _hang_reopen(o["hwnd"], nm, lambda: _idle_s() >= 5 and _folder_last(o["folder"], o.get("frm")) <= last, None, (), o["folder"])
             finally: gui_release()
             log.append(f"{nm} の固まった窓：{why}")
             if state == "hung": o["pn"] = o.get("pn", 0) + 1; o["probe"] = time.time() + min(HUNG_PROBE_S * 2 ** o["pn"], HUNG_SEND_MAX); jsave(ACCT_F, st)
@@ -4997,7 +5523,7 @@ def _crash_tick(st, log):
             if not any(x[0] == h and x[1] == b for x in _crash_dialogs()): continue
             own = _owner_hwnd(h)  # 押す前に持ち主の窓を控える：利用者が Close を押して窓ごと閉じた場合を「開き直した」と誤らない（監査 8b6cec3-中2）
             seen[k] = time.time(); jsave(ACCT_F, st)  # 周回は状態を読み直す：保存しないと 1 時間に 1 回の制限が次の周回で消える
-            gone = _press_until_gone(h, b, lambda: _crash_dialogs()) and (_hwnd_alive(own) or _has_window(os.path.basename(root.rstrip("/\\"))))  # 窓を作り直した場合は同じフォルダの窓で判定する
+            gone = _press_until_gone(h, b, lambda: _crash_dialogs(), lambda: _idle_s() >= 5) and (_hwnd_alive(own) or _has_window(os.path.basename(root.rstrip("/\\"))))  # 窓を作り直した場合は同じフォルダの窓で判定する
         finally: gui_release()
         log.append(f"{now()} {os.path.basename(root)} の窓は画面の処理が落ちて止まっていた：" + ("開き直した" if gone else "開き直せない（ダイアログが残るか窓が閉じられた．1 時間後に再試行）"))
         if gone: st.setdefault("rearm_due", {})[k] = {"t": time.time(), "lim": 1}; jsave(ACCT_F, st); _rearm_due(st, log)
@@ -5034,12 +5560,23 @@ def _resend_back(q, why, count):
     return round(w / 60)
 
 
+def _resend_pause(q, full):
+    """枠が満杯だった時間だけ送り直しの期限の起点を後ろへずらし，今の票を返す（監査 48-重大1・中1）．resend_full：満杯を最後に数えた時刻"""
+    with locked(q):
+        r = jload(q); t = time.time(); f = r.get("resend_full"); rs = r.get("resend")
+        if r.get("status") != "expired" or not rs or r.get("resend_done") or r.get("resend_over") or not (full or f) or full and f and 0 <= t - f < 60: return r
+        if f: rs["t"] = rs.get("t", 0) + max(0, t - max(f, rs.get("t", 0)))
+        r["resend_full"] = t
+        if not full: r.pop("resend_full"); r["resend_next"] = 0  # 枠が戻った走査で送る：満杯の前に付けた間隔を残さない（監査 49-3）
+        jsave(q, r); return r
+
+
 def _resend_expire(q, st, log):
     """期限（6 時間）までに送り直せなかった票に理由を残す（監査 31-3：記録も知らせも無く対象から外れた）．resend_done には書かない：届いた・受領を待つの判定に使う欄で，書くと古い票の遅い受領を期限なしに認める"""
     with locked(q):
         r = jload(q)
         if r.get("status") != "expired" or r.get("resend_done") or r.get("resend_over"): return
-        why = "送り直しの期限（6 時間）を過ぎた．最後の状態：" + (str((r.get("resend_last") or ["", ""])[1]) or ("再読み込みの後に失敗した" if r.get("resend_attempts") else "一度も試していない（利用者か会話の動きが続いた，窓が無い，新しい交代がある等）"))
+        why = "送り直しの期限（6 時間）を過ぎた．最後の状態：" + (str((r.get("resend_last") or ["", ""])[1]) or ("再読み込みの後に失敗した" if r.get("resend_attempts") else "一度も試していない（利用者か会話の動きが続いた，窓が無い，仮想メモリが足りない，新しい交代がある等）"))
         r["resend_over"] = [now(), why]; jsave(q, r)
     log.append(f"{now()} 交代票 {r.get('tag')}：{why}"); st.setdefault("resend", []).append([now(), r.get("tag"), why]); st["resend"] = st["resend"][-50:]
 
@@ -5060,12 +5597,17 @@ def _resend_tick(st, log, idle_need=None):
     for q, r in tickets:
         rs = r.get("resend"); tag = r.get("tag"); frm = r.get("from"); folder = (rs or {}).get("folder")
         if r.get("status") != "expired" or not rs or r.get("resend_done") or r.get("resend_over"): continue
+        try:
+            full = _quota_full()  # 枠が満杯の間に送っても会話にならず，1 票 1 回の再読み込みを使い切る（12/27）．期限・再試行の間隔より先に見る（監査 48-重大1）
+            if full or r.get("resend_full"): r = _resend_pause(q, full); rs = r.get("resend") or rs
+            if full or r.get("status") != "expired": continue
+        except Exception as e: st["resend_error"] = [now(), tag, f"{type(e).__name__}: {e}"]; continue
         if time.time() - rs.get("t", 0) <= RESEND_S and (r.get("resend_attempts", 0) >= 1 or time.time() < r.get("resend_next", 0)): continue
         try:
             if time.time() - rs.get("t", 0) > RESEND_S: _resend_expire(q, st, log); continue
             if any(o.get("from") == frm and o.get("t", 0) > r.get("t", 0) for _, o in tickets): continue  # 交代元が新しい交代を試した：古い票は送らない
             if _pending_from(frm) or _accepted_from(frm): continue
-            if _hung_hold(st, folder): continue
+            if _hung_hold(st, folder) or _mem_short(): continue  # 仮想メモリが足りない間の再読み込みは欄が動かず，回数だけを使い切る（12/28）
             last = _folder_last(folder, frm)
             if time.time() - last < idle_need or _idle_s() < 30 or not screen_usable() or gui_busy(): continue
             if _new_transcript(folder, r.get("t", 0) - 5, frm, tag)[0]: continue  # 実は届いていた（受領が遅いだけ）
@@ -5077,32 +5619,27 @@ def _resend_tick(st, log, idle_need=None):
                 if not stuck:
                     ok_, fmsg = focus_folder(folder)
                     t = _fg_title()
-                    if not ok_ or "Visual Studio Code" not in t or not _title_has(t, nm): continue  # 再試行（前面の窓が違う・窓が無い）
+                    if not ok_ or "Visual Studio Code" not in t or not _title_has(t, nm) or _idle_s() < 5: continue  # 再試行（前面の窓が違う・窓が無い・前面化の間に利用者の入力が始まった：監査 72-中2）
                     h = _fg_hwnd()
                 with locked(q):
                     r = jload(q)
                     if r.get("status") != "expired" or _accepted_from(frm): continue  # 票 17（監査 V28-中 1）：前面化の間に遅れて届いた交代先が受領した票の窓を再読み込みしない
                     r["resend_attempts"] = r.get("resend_attempts", 0) + 1; jsave(q, r)
-                import ctypes
-                u = ctypes.windll.user32
                 with _keep_input():  # 再読み込みと送り直しを一つの記録・復元で包む（監査 IME2-中3）
                     mark = _exthost_mark(); pids = _exthost_pids(folder); done = False; how = "再読み込み"; state = "ok"; blind = False; last_try = r.get("resend_soft", 0) >= 2
                     if not stuck:
-                        for k in (0x11, 0x12, 0x10): u.keybd_event(k, 0, 0, 0)
-                        u.keybd_event(0x7B, 0, 0, 0); u.keybd_event(0x7B, 0, 2, 0)   # Ctrl+Alt+Shift+F12：workbench.action.reloadWindow（拡張ホストに依らず効く．窓の描画が固まっていると効かない）
-                        for k in (0x10, 0x12, 0x11): u.keybd_event(k, 0, 2, 0)
-                        _mark_own()
-                        end = time.time() + float(os.environ.get("AROS_RELOAD_PROOF_S", "45"))  # 設計値：越えても _hang_reopen が 60 秒まで見続ける
-                        while mark is not None and not done and time.time() < end:
-                            done = _exthost_exited(mark, pids)
-                            if not done: time.sleep(1.0)
-                    if not done:  # 固まったと断定できた時だけ控えを記録する．断定できなければ票を戻して 3 回まで試す（監査 hang-H1・M1）
+                        done = _press_reload(folder, mark, pids, nm)
+                    if done is None: state, how = "busy", "再読み込みの直前に利用者の操作が始まった"  # 打っていない：窓の判定も送信もせず，試行の回数を戻す（監査 b74-中1）
+                    elif not done:  # 固まったと断定できた時だけ控えを記録する．断定できなければ票を戻して 3 回まで試す（監査 hang-H1・M1）
                         if gui_acquire(f"AROS 交代 {tag} の送り直し（固まった窓の開き直し）", minutes=5) is False: state, how = "busy", "画面を他の会話が使用中"
-                        else: state, how = _hang_reopen(h, nm, lambda: _idle_s() >= 5 and _folder_last(folder, frm) <= last, mark, pids)
+                        else: state, how = _hang_reopen(h, nm, lambda: _idle_s() >= 5 and _folder_last(folder, frm) <= last, mark, pids, folder)
                         if state == "alive" and mark is None and not stuck: state, how, blind = "ok", "再読み込み（起きたかを確かめる記録が無い．応答待ちのダイアログは出ない）", True  # 判定に使える記録が無い時も，固まっていないかを 60 秒見てから送る（監査 31-2：描画の固まった窓は IsHungAppWindow が 0 で，応答の有無だけでは見分けられない）
                         if state == "ok" and _idle_s() < 5: state = "busy"; how += "が，利用者の入力があるので前面にしない"  # 新しい窓を待つ間（最大 60 秒）に始まった入力を奪わない（監査 26-重大2）
                         elif state == "ok" and not focus_folder(folder)[0]: state = "gone"; how += "が，前面にできない"
                     if state == "ok" and not _window_ready(nm, float(os.environ.get("AROS_RELOAD_WAIT", "90"))): state = "gone"; how += "の後に窓が戻らない"
+                    if state in ("ok", "alive", "gone") and _quota_full():  # 監査 47-4・48-重大2・49-1．固まったと確かめた窓（hung）だけは，控えの経路へ渡す．間隔は付けず，枠が戻った次の走査で送る（48-中2）
+                        with locked(q): r = jload(q); r.update(resend_attempts=0, resend_next=0, resend_full=time.time(), resend_last=[now(), how + "の間に枠が 100% になった"]); jsave(q, r)
+                        log.append(f"交代票 {tag} の送り直しを，枠が戻るまで待つ：{how}の間に枠が 100% になった"); continue
                     if state == "busy" or state in ("alive", "gone") and not last_try:
                         w = _resend_back(q, how, state != "busy"); log.append(f"交代票 {tag} の送り直しを {w} 分後にやり直す：{how}"); continue
                     if state in ("hung", "gone"): res = f"再読み込みが起きず，窓も開き直せない（{how}）"; _hung_note(st, folder, frm, h, how, log)
@@ -5112,7 +5649,7 @@ def _resend_tick(st, log, idle_need=None):
                             if _new_transcript(folder, r.get("t", 0) - 5, frm, tag)[0] or _accepted_from(frm) or _pending_from(frm): res = how + "→既に届いていた（送らない）"
                             else: res = how + "→" + sidebar_send(rs["prompt"], folder, tag, frm, since=r.get("t", 0))
                         except Refuse as e: res = f"{how}→送り直しの失敗：{e}"
-                        if (blind or state == "alive") and "記録が一度もできない" in res: _hung_note(st, folder, frm, h, "応答するが，送っても会話が始まらない", log, resp=True)
+                        if (blind or state == "alive") and "記録が一度もできない" in res and "交代元の会話へ" not in res: _hung_note(st, folder, frm, h, "応答するが，送っても会話が始まらない", log, resp=True)
             finally: gui_release()
             with locked(q):
                 r = jload(q); r["resend_done"] = [now(), res]; jsave(q, r)
@@ -5284,7 +5821,7 @@ def _watch_retake(child, dead, sent, pf):
         except (OSError, ValueError): h_ = 0
         if h_ and h_ != os.getpid() and not (child is not None and h_ == child.pid and sent) and _pid_alive(h_): os._exit(0)
     if got == "fail": print(f"{now()} 監視の mutex を作れない（エラー {e}）：他の監視が居ないので続ける．周期の起動が始まれば譲る", file=sys.stderr)
-    try: write_atomic(pf, str(os.getpid()))  # 続けると決めた時だけ pid を書き戻す（死んだ子の pid を残さない．監査 V16-1・V17-2）
+    try: _watch_claim()  # 続けると決めた時だけ pid を書き戻す（死んだ子の pid を残さない．監査 V16-1・V17-2）
     except OSError: pass
 
 
@@ -5365,15 +5902,16 @@ def _account_tick(st, log):
                 if _accepted_from(x["sid"]): continue  # 先の引き継ぎを待つ数分の間に交代が済んだ（12/18 AROS：周回の始めの一覧のまま送り，余分な会話ができた）
                 if any(str(j_.get("from")).lower() == x["sid"] and _rot_inflight(j_, resend_s=1800)
                        for j_ in (_jload_safe(r_) for r_ in glob.glob(os.path.join(ROT_D, "*.json")))): continue  # 票の受領を門の期限まで待つ（二重の交代先を作らない）
-                if time.time() - x.get("tried", 0) < float(os.environ.get("AROS_ACCT_RETRY_S", "60")): continue  # 錠の取り合いで票を量産しない（監査 V15-A1）
+                if time.time() < x.get("pf_next", 0) or time.time() - x.get("tried", 0) < float(os.environ.get("AROS_ACCT_RETRY_S", "60")): continue  # 錠の取り合いで票を量産しない（監査 V15-A1）
                 if lim_ is None: lim_ = limit_targets()
                 if _limited_successor(x, lim_): x["tried"] = time.time(); continue  # 見送りも試行の時刻に数え，60 秒は見直さない（監査 V19-M3）．引き継ぎ先の新しい会話が利用制限で止まっている：解除後に _limit_tick がその会話を再開する（12/16：票の期限切れの再試行で各テーマに新しい会話が 2 つずつできた）
                 x["tried"] = time.time(); x.setdefault("t0", x["tried"])  # 最初の試みの時刻（引き継ぎ先の判別に使う）
                 x["n"] = x.get("n", 0) + 1; st["queue"] = q; jsave(ACCT_F, st)
                 try: m = account_handover(x)
                 except Exception as e: m = f"{x['sid'][:8]}：失敗（{type(e).__name__}: {e}）"
-                log.append(m); st.setdefault("handovers", []).append([now(), m]); st["handovers"] = st["handovers"][-200:]
-                if "未成立" not in m and "失敗" not in m and "受領なし" not in m: x["n"] = 99  # 成立
+                _pf_flush(st, log); log.append(m); st.setdefault("handovers", []).append([now(), m]); st["handovers"] = st["handovers"][-200:]
+                if _pf_held(m, x): x["n"] = x.get("n", 1) - 1
+                elif "未成立" not in m and "失敗" not in m and "受領なし" not in m: x["n"] = 99  # 成立
                 elif "：未成立（画面は " in m and "が使用中" in m: x["n"] = x.get("n", 1) - 1  # 錠の取り合いに負けただけは失敗に数えない
                 elif "時間切れ（PC の負荷）" in m and x.get("slow", 0) < 10: x["n"] = x.get("n", 1) - 1; x["slow"] = x.get("slow", 0) + 1  # 負荷の時間切れは失敗に数えない（上限 10 回は別に数える．30 回では監視が数時間止まる．監査 V18-3）
                 jsave(ACCT_F, st)
@@ -5695,6 +6233,7 @@ def orphan_targets(tnow=None):
     return out
 
 
+ORPHAN_WIN_N = 6  # 窓の側の失敗を回数に数えない上限（1 日）．1 回に 8〜15 分を使うので，直らない窓を無制限には試さない（設計値）
 ORPHAN_ALIVE_S = 1800.0  # 試行からこの秒数より後にも発言があれば，その再開は成功していたとみなす（設計値：受領待ち 240 秒と孤立の検知 20 分より長く取る）
 
 
@@ -5714,11 +6253,18 @@ def _orphan_tick(st, log):
         if x["sid"] in lim_sids or _hung_hold(st, x["cwd"]): continue  # 利用制限の再開（_limit_tick）に任せる．固まった窓へ送らない
         o = O.get(os.path.normcase(x["root"])) or {"n": 0, "t": 0, "t0": tnow, "first": now()}
         if o["n"] and (_last_talk(x["jsonl"]) or 0) > o.get("t", 0) + ORPHAN_ALIVE_S: o = {"n": 0, "t": 0, "t0": tnow, "first": now()}  # 再開の後に動き続けた会話の新しい停止は数え直す（12/23 灯火：7 時間動いた後の停止を，前日の 3 回の上限で放置した）
-        if o["n"] >= 3 or tnow - o.get("t", 0) < float(os.environ.get("AROS_ORPHAN_RETRY_S", "3600")): continue
+        if o["n"] >= 3 or tnow < o.get("pf_next", 0) or tnow - o.get("t", 0) < float(os.environ.get("AROS_ORPHAN_RETRY_S", "3600")): continue
+        full = _quota_full()
+        if full:  # 枠が満杯の間は新しい会話が応答できない：送らず，回数に数えない（12/27 テレメトリ2027 は 3 回を使い切り，枠が戻った後も再開されなかった）
+            if st.get("orphan_full") != full: st["orphan_full"] = full; log.append(f"孤立したテーマの再開を待つ：{os.path.basename(x['root'])}（{full}）")
+            jsave(ACCT_F, st); return
+        st.pop("orphan_full", None)
         if gui_busy() or not screen_usable(): jsave(ACCT_F, st); return  # 画面が使えるまで待つ（次の周回．回数に数えない）
         O[os.path.normcase(x["root"])] = o
-        o["n"] += 1; o["t"] = tnow; jsave(ACCT_F, st)
-        log.append(f"孤立したテーマを検知：{os.path.basename(x['root'])}（作業票があるのに会話が {x['quiet_s'] // 60} 分動いていない．最後の会話 {x['sid'][:8]}）→ " + orphan_resume(x))
+        t_ = o["t"]; o["n"] += 1; o["t"] = tnow; jsave(ACCT_F, st); m = orphan_resume(x)
+        if _pf_held(m, o): o["n"] -= 1; o["t"] = t_
+        elif "記録が一度もできない" in m and "交代元の会話へ" not in m and o.get("w", 0) < ORPHAN_WIN_N: o["n"] -= 1; o["w"] = o.get("w", 0) + 1  # 窓の側の失敗：窓が直った後の再開の回数を残す．指示文が交代元へ入った時は窓が動いているので数える（監査 72-低3）（12/28 灯火は仮想メモリの不足で 3 回を使い切った）
+        jsave(ACCT_F, st); log.append(f"孤立したテーマを検知：{os.path.basename(x['root'])}（作業票があるのに会話が {x['quiet_s'] // 60} 分動いていない．最後の会話 {x['sid'][:8]}）→ {m}")
         return
     jsave(ACCT_F, st)
 
@@ -5795,7 +6341,7 @@ def _limit_tick(st, log):
                 if not o.get("lift_max"): o["lift_max"] = 1; log.append(f"早い解除による再開は 2 回試した：{sid[:8]} は記録の解除時刻まで待つ")
                 continue
             if not o.get("lift_log"): o["lift_log"] = 1; log.append(f"利用制限は記録の解除時刻より前に解除された（公式の使用率で確認）：{sid[:8]} を再開する")
-        if tnow - o.get("tried", 0) < float(os.environ.get("AROS_ACCT_RETRY_S", "60")): continue
+        if tnow < o.get("pf_next", 0) or tnow - o.get("tried", 0) < float(os.environ.get("AROS_ACCT_RETRY_S", "60")): continue
         if 0 <= time.time() - st.get("resume_t", 0) < gap: break  # 前の再開から間を置く．次の周回で優先の順に続ける
         over = False  # cap_t＝空き 0 を最初に見た時刻．空きのある周期で消す（再監査-1：古い cap_t で即座に上限を越えない）
         if slots <= 0:
@@ -5822,7 +6368,8 @@ def _limit_tick(st, log):
         except Exception as e: m = f"{sid[:8]}：失敗（{type(e).__name__}: {e}）"
         log.append(m); st.setdefault("resumes", []).append([now(), m]); st["resumes"] = st["resumes"][-200:]
         if "再開した" in m or "：成立" in m or ("引き継ぐ" in m and "受領なし" in m): st["resume_t"] = time.time(); _lift_count(st, o, tnow)  # 会話が動き出した時だけ間を置く：失敗は次の会話を待たせない
-        if "再開した" in m or "：成立" in m: o["n"] = 99; slots -= 1
+        if _pf_held(m, o): o[ck] -= 1
+        elif "再開した" in m or "：成立" in m: o["n"] = 99; slots -= 1
         elif "引き継ぐ" in m and "受領なし" in m: slots -= 1  # 受領待ちの引き継ぎも 1 つの会話を動かす（監査-低5）．未成立・失敗は動かしていないので数えない（監査 V-wip22b-3）
         elif "：未成立（画面は " in m and "が使用中" in m: o[ck] -= 1
         elif "時間切れ（PC の負荷）" in m and o.get("slow", 0) < 10: o[ck] -= 1; o["slow"] = o.get("slow", 0) + 1
@@ -6389,7 +6936,7 @@ def _release_check():
         return r
     def run1(t):
         try:
-            p = subprocess.run([sys.executable, "-X", "utf8", t], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5400, cwd=HERE, env=dict(_child_env(), AROS_NO_ARCHIVE="1", AROS_RELEASE_CHECK="1"))  # 会話の ID を渡さない（監査 merge20261223-5）
+            p = subprocess.run([sys.executable, "-X", "utf8", t], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5400, cwd=HERE, env=dict(_child_env(), AROS_NO_ARCHIVE="1", AROS_RELEASE_CHECK="1", AROS_PANE_MIN_GB="0"))  # 会話の ID を渡さない（監査 merge20261223-5）
             return p.returncode, "\n".join(l for l in (p.stdout + "\n" + p.stderr).splitlines() if l.strip() and not l.startswith("合格"))[-2000:]  # 時々落ちる試験の原因を後から特定できるよう，合格の行を除いた出力の末尾を残す（12/15 test_ops が 1 回だけ不合格で再現せず）
         except subprocess.TimeoutExpired: return "時間切れ", ""
     ts = sorted(sorted(glob.glob(os.path.join(HERE, "evals", "test_*.py"))), key=lambda t: os.path.basename(t) not in ("test_package.py", "test_package_approval.py", "test_package_life.py", "test_ops.py", "test_drift.py"))

@@ -36,6 +36,29 @@ if os.name == "nt":
             "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage", "PrivateUsage")]
 
 
+def how_audit():
+    """独立監査の案内の文．生成に失敗しても，拒否と警告を消さない（Codex 51-重大4・53-中2）"""
+    try: return f"独立監査（UD-131）は {review_cmd()} で代える．"
+    except Exception: return "独立監査（UD-131）は，経緯を切り離した手順で自分で直列に行う．"
+
+
+def review_cmd():
+    """独立監査の道具の完全なパス．相対パスだけを示すと，他のテーマの会話が `find /` でディスク全体を探し，CPU を埋めた（12/27）"""
+    c = []
+    try:
+        h = json.load(open(os.environ.get("AROS_CONFIG") or os.path.join(os.path.expanduser("~"), ".aros", "config.json"), encoding="utf-8")).get("home")
+        if isinstance(h, str) and os.path.isabs(h): c.append(os.path.join(h, "env", "review_codex.py"))
+    except Exception: pass
+    c.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "review_codex.py"))
+    for x in c:
+        if os.path.isfile(x):
+            if any(k in x for k in '"\u201c\u201d\u201e\u2018\u2019\u201a\u201b') or "'" in x and any(k in x for k in "$`"):  # PowerShell は曲がった引用符も引用符と読む（Codex 57-中1）
+                return f"Codex の査読（道具は {x}．シェルに合わせて引用符を付けて起動する）"
+            q = "'" if any(k in x for k in "$`") else '"'  # 二重引用符の中の $ と ` は，PowerShell と bash が展開する（Codex 54-中1）
+            return f'`python -X utf8 {q}{x.replace(chr(92), "/")}{q} <束> --out <結果>`（Codex の査読）'
+    return "Codex の査読（道具 review_codex.py はこの PC の AROS の本体に見つからない．探さず，経緯を切り離した手順で自分で監査する）"
+
+
 def top(n=4):  # tasklist は負荷時に 20 s を超えるので，OS の関数で直接数える（全プロセスで 0.1 s 程度）
     try:
         k, ps = ctypes.windll.kernel32, ctypes.windll.psapi
@@ -138,11 +161,11 @@ def main():
     free, total = r; WARN_GB, BLOCK_GB = thresholds(total)
     if mode == "agent" and no:
         print(f"メモリの見張り：コミットの余裕 {free:.1f} GB（上限 {total:.0f} GB）が {BLOCK_GB:.0f} GB 未満のため，内部エージェントの起動を止めた（起動待ち {no[2]} 本の分 {no[2] * AGENT_GB:.1f} GB を余裕から引いて比べる）．"
-              f"PC 全体が上限に達すると全ての会話が落ちる（12/14 に発生）．この会話の中で直列に処理する．独立監査（UD-131）は `python -X utf8 env/review_codex.py <束> --out <結果>`（Codex の査読）で代える．上位：{top()}", file=sys.stderr)
+              f"PC 全体が上限に達すると全ての会話が落ちる（12/14 に発生）．この会話の中で直列に処理する．{how_audit()}", file=sys.stderr)
         sys.exit(2)
     if mode == "start" and free < WARN_GB:
         msg = (f"[メモリ逼迫] コミットの余裕 {free:.1f} GB / 上限 {total:.0f} GB（{WARN_GB:.0f} GB 未満）．上位：{top()}．"
-               "内部エージェント・重い処理・並列の試験・ブラウザの新しいタブを控え，直列に処理する．独立監査は env/review_codex.py（Codex の査読）で代える．"
+               f"内部エージェント・重い処理・並列の試験・ブラウザの新しいタブを控え，直列に処理する．{how_audit()}"
                "メモリ不足は解消できない恒常の制約としてユーザーが決めた（12/22）：アプリを閉じてよいかをユーザーに尋ねない．")
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}}, ensure_ascii=False))
 

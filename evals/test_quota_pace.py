@@ -131,7 +131,9 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     def refuse(*a):
         try: A.pace_off(*a); return False
         except A.Refuse: return True
-    chk("(q1) 本体のフォルダ以外の会話・不明な呼び出し元は拒否", refuse(S2[:8], "見込みの計算が誤っている", S1) and refuse(S2[:8], "見込みの計算が誤っている", None))
+    import io; _si = sys.stdin; sys.stdin = io.StringIO()  # 切り離した窓で走らせると標準入力が端末になり，不明な呼び出し元が利用者の端末とみなされる（12/28 の release-check の不合格）．端末の側は q9〜q11 が見る
+    try: chk("(q1) 本体のフォルダ以外の会話・不明な呼び出し元は拒否", refuse(S2[:8], "見込みの計算が誤っている", S1) and refuse(S2[:8], "見込みの計算が誤っている", None))
+    finally: sys.stdin = _si
     chk("(q2) 理由が無い・短いと拒否", refuse(S2[:8], "", S9) and refuse(S2[:8], "誤り", S9))
     chk("(q3) 該当の印が無いと拒否", refuse("abcdef12", "見込みの計算が誤っている", S9))
     A.pace_off(S2[:8], "見込みの計算が誤っている", S9)
