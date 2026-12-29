@@ -4027,7 +4027,19 @@ def _raise_self():
 _CWDS = {"f": None, "m": {}, "t": 0.0, "n": 0}  # 会話の作業フォルダの写し {記録のパス: [作成時刻 ns, 大きさ, 作業フォルダ]}．会話の一覧を作る処理だけが読み書きする（道具の呼び出しごとの門には負担を足さない）
 
 
-def _cwd_sig(p): s_ = os.stat(p); return getattr(s_, "st_birthtime_ns", None) or s_.st_ctime_ns, s_.st_size
+def _cwd_sig(s_): return getattr(s_, "st_birthtime_ns", None) or s_.st_ctime_ns, s_.st_size
+
+
+def _cwd_hit(p, g):
+    """写しにある作業フォルダ．作成時刻が同じで縮んでいなければ，同じ記録に書き足されただけなので使える．無ければ None"""
+    h = _CWDS["m"].get(p) if _CWDS["f"] else None
+    if h and h[0] == g[0] and h[1] <= g[1]: _CWD_OF[p] = h[2]; return h[2]
+    return None
+
+
+def _cwd_ls(p, s_):
+    """フォルダの一覧で得た記録 p の作業フォルダ．s_：一覧の属性．写しにあれば，記録に触れずに返す"""
+    return _cwd_hit(p, _cwd_sig(s_)) or _jsonl_cwd(p)
 
 
 def _cwds_sync():
@@ -4047,10 +4059,10 @@ def _cwds_sync():
 @_by_stat
 def _jsonl_cwd(p):
     if not _CWDS["f"]: return _jsonl_cwd_read(p)
-    try: g = _cwd_sig(p)
+    try: g = _cwd_sig(os.stat(p))
     except OSError: return _jsonl_cwd_read(p)
-    h = _CWDS["m"].get(p)
-    if h and h[0] == g[0] and h[1] <= g[1]: _CWD_OF[p] = h[2]; return h[2]  # 同じ記録に書き足されただけ
+    h = _cwd_hit(p, g)
+    if h: return h
     c = _jsonl_cwd_read(p)
     if c: _CWDS["m"][p] = [*g, c]; _CWDS["n"] += 1  # 見つからない・読めない結果は残さない
     return c
@@ -4311,7 +4323,7 @@ def _hidden(p, sid=None, unknown=True, notices=False):
     if t is None:
         if unknown: return True
         t = os.path.getmtime(p)
-    return t <= at + 1 or notices and _only_notices(p, at)  # （12/28 研究 d8f9a821・0d3ad43b）
+    return t <= at + 1 or notices and _only_notices(p, at)  # （12/28 研究の 2 会話）
 
 
 def _archived_at(sdir, sid):
@@ -5459,6 +5471,9 @@ def _preflight_check(folder, frm, h, nm, k, tr, dead, still, host_dead=lambda: F
     return state, why  # 確かめる途中の busy も送らない：待つ間に止まったと分かっていることがある（Codex 65-重大2）．利用者の操作が続くだけなら，次の回は確かめる前に ok で戻る
 
 
+def _gui_lost(m): return "：未成立（画面は " in m and "が使用中" in m  # 画面の錠を他の会話に取られて送らなかった
+
+
 def _pf_held(m, o):
     """結果 m が「窓が使えないので送らなかった」なら True．送っていないので，呼び出し元は試行の回数に数えない（数えると，窓が直る前に上限を使い切り，直った後も再開しない．Codex 65-重大1）．
     次に試す時刻を o["pf_next"] に置く：60 秒おき，4 回目から倍にして 30 分まで延ばす（確かめるたびに最長 2 分ほど監視を占めるため）"""
@@ -5681,8 +5696,8 @@ def _theme_conv(r, idx, gone):
     E = [e for e in _theme_entries(r, *idx, gone) if e[1] not in gone]
     if not E: return None
     n = _RD[0]
-    mt, sid, p, cwd = _pick_conv(E, gone); sub = max(_sub_mtime(e[2], e[1]) for e in E)
-    x = {"sid": sid, "jsonl": p, "cwd": r, "root": r, "last": max([sub] + [min(e[0], last_activity(e[2])) for e in E]), "reply": max([sub] + [_last_reply_t(e[2]) for e in E])}
+    mt, sid, p, cwd = _pick_conv(E, gone); sub = _subs_mtime(E)
+    x = {"sid": sid, "jsonl": p, "cwd": r, "root": r, "last": max(sub, _max_t(E, lambda e: min(e[0], last_activity(e[2])))), "reply": max(sub, _max_t(_fresh(E), lambda e: _last_reply_t(e[2]), 60.0))}  # 応答の時刻は書き込みより前．60 秒は時計の合わせ直しの余裕
     if _RD[0] != n: raise _RD[1]  # 時刻を読めなかった：既定の値で決めない（監査 40-中1）
     return x
 
@@ -5844,7 +5859,7 @@ def _main_gone_tick(st, log, tnow=None):
         if only:
             try: ok_, why = focus_folder(x["root"])
             finally: gui_release()
-            why = f"窓だけを開いた（{only}）" if ok_ else why
+            why = f"窓だけを開いた（{only}）" if ok_ else "窓を開く：未成立（" + why + "）"
         else:
             why = orphan_resume(x, MG_WHY); ok_ = any(m in why for m in ("：成立．", "交代済み", "受領済み", "続けている", "送り直す）"))
         _step("窓と会話の再開")
@@ -5852,6 +5867,7 @@ def _main_gone_tick(st, log, tnow=None):
         else:
             o["why"] = why[:300]; o["next"] = time.time() + MG_RETRY_S; n_ = o["n"]
             if _pf_held(why, o): o["n"] -= 1; o["next"] = o["pf_next"]; o["held"] = tnow  # 窓が使えずに送れない間は，期限を最後の保留から数える（作業票の無いテーマは孤立の見張りが拾わない．Codex 67-中1）
+            elif _gui_lost(why): o["n"] -= 1; o["next"] = time.time() + 60; o["held"] = tnow  # 画面の錠の取り合いに負けただけ：送っていないので数えない（12/29．届け出 31261b62）
             jsave(ACCT_F, st); log.append(f"{os.path.basename(k)} の復旧（{n_} 回目）は未成立：{why}")
         return
 
@@ -6380,7 +6396,7 @@ def _account_tick(st, log):
                 if lim_ is None: lim_ = limit_targets()
                 if _limited_successor(x, lim_): x["tried"] = time.time(); continue  # 見送りも試行の時刻に数え，60 秒は見直さない（監査 V19-M3）．引き継ぎ先の新しい会話が利用制限で止まっている：解除後に _limit_tick がその会話を再開する（12/16：票の期限切れの再試行で各テーマに新しい会話が 2 つずつできた）
                 if time.time() - x.get("hold_t", 0) < float(os.environ.get("AROS_ACCT_RETRY_S", "60")): continue
-                pv, pk = _peer_verdict(x, st, cur)  # 列に積んだ後に利用者が同じフォルダで始めた会話を，送る直前に見る（12/28 23:34：f492464a が作業中なのに 004c6110 の後継 bc7d3a1d を作り，二重になった．票 43）
+                pv, pk = _peer_verdict(x, st, cur)  # 列に積んだ後に利用者が同じフォルダで始めた会話を，送る直前に見る（12/28 23:34：ある会話が作業中なのに，別の会話の後継を作り，二重になった．票 43）
                 if pv == "hold":
                     if not x.get("hold_t"): log.append(f"引き継ぎを待つ：{x['sid'][:8]} と同じフォルダで会話 {pk[:8]} が動いている（作業を続けるなら引き継がない．短く終われば引き継ぐ）")
                     x["hold_t"] = time.time(); st["queue"] = q; jsave(ACCT_F, st); continue
@@ -6393,7 +6409,7 @@ def _account_tick(st, log):
                 if _pf_held(m, x): x["n"] = x.get("n", 1) - 1
                 elif "二枚目を送らない" in m or "別の票で交代済み" in m: x["n"] = x.get("n", 1) - 1; x["pf_next"] = time.time() + 600  # この会話は送れていない：別の票の後継が決まってから，送る直前の判定で決め直す（監査 6-低4）
                 elif "未成立" not in m and "失敗" not in m and "受領なし" not in m: x["n"] = 99; (st.get("also") or {}).pop(x["sid"], None)  # 成立
-                elif "：未成立（画面は " in m and "が使用中" in m: x["n"] = x.get("n", 1) - 1  # 錠の取り合いに負けただけは失敗に数えない
+                elif _gui_lost(m): x["n"] = x.get("n", 1) - 1  # 錠の取り合いに負けただけは失敗に数えない
                 elif "時間切れ（PC の負荷）" in m and x.get("slow", 0) < 10: x["n"] = x.get("n", 1) - 1; x["slow"] = x.get("slow", 0) + 1  # 負荷の時間切れは失敗に数えない（上限 10 回は別に数える．30 回では監視が数時間止まる．監査 V18-3）
                 jsave(ACCT_F, st)
             st["queue"] = _promote(st, [x for x in q if x.get("n", 0) < 5], log); jsave(ACCT_F, st)
@@ -6455,7 +6471,7 @@ def limit_targets(active_h=None):
         try: mt = os.path.getmtime(p)
         except OSError: continue
         if mt < old: continue
-        hid = _hidden(p, sid)  # 隠した会話は最新の選定の前に除く（12/23 EMS：アーカイブの後も記録が進んだ 893bf6b9 が最新に選ばれ，止まった 3180322b が再開の対象から消えた）
+        hid = _hidden(p, sid)  # 隠した会話は最新の選定の前に除く（12/23 EMS：アーカイブの後も記録が進んだ前の会話が最新に選ばれ，止まった担当の会話が再開の対象から消えた）
         cwd = _jsonl_cwd(p)  # 記録の置き場所の名前は日本語が全て - になり別のフォルダと衝突するので，作業フォルダで最新を決める
         if not cwd: continue
         k = os.path.normcase(os.path.abspath(cwd))
@@ -6712,14 +6728,61 @@ def _awaits_user(p):
     return cut
 
 
-def _sub_mtime(p, sid):
+def _sub_mtime(p, sid, exact=True):
     """会話の内部エージェント（<sid>/subagents/）の記録の最新の更新時刻．親の記録が静かでも内部エージェントが動いていれば生きている（監査 t29-中2）"""
     m = 0.0; d_ = os.path.join(os.path.dirname(p), sid, "subagents")
-    try: L = [os.path.join(d_, f) for f in os.listdir(d_) if f.endswith(".jsonl")]
+    try: L = _ls_jsonl(d_)
     except OSError as e: _rd_err(e); return m  # 一覧を読めないことを「内部エージェントが無い」と区別する
-    for g in L:
-        try: m = max(m, os.path.getmtime(g))
+    for f, s_ in L:
+        try: m = max(m, os.path.getmtime(os.path.join(d_, f)) if exact else s_.st_mtime)
         except OSError as e: _rd_err(e)
+    return m
+
+
+RECENT_S = 2 * 86400  # この秒数以内の記録は動いている会話かもしれない
+
+
+def _pmap(f, L):
+    """L の各要素の f を順に返す．多ければ 8 本を並行に読む（飽和したディスクでは 1 本ずつ待つ時間が合計になる）"""
+    if len(L) < 16: return [f(x) for x in L]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(8) as ex: return list(ex.map(f, L))
+
+
+def _ls_jsonl(d):
+    """フォルダ d の *.jsonl の [(名, 属性)]．属性はフォルダの一覧から取り，ファイルを 1 件ずつ開かない：PC の起動の直後は HDD が飽和して 1 回 70〜100 ms かかり，
+    2,122 件の時刻を 1 件ずつ読む索引に 533 秒かかった（12/29．届け出 31261b62）．ただし書き手が開いたままの記録では一覧の値が古い（票 51 の監査 中1）ので，直近の記録の時刻は呼び出し元が実物から読み直す"""
+    out = []
+    with os.scandir(d) as it:
+        for e in it:
+            if not e.name.endswith(".jsonl"): continue
+            try: out.append((e.name, e.stat()))
+            except FileNotFoundError: pass
+            except OSError as x: _rd_err(x)
+    return out
+
+
+def _subs_mtime(E):
+    """会話の一覧 E の内部エージェントの記録の，最新の更新時刻．親が直近のものだけ，記録の実物の時刻を読む"""
+    t = time.time() - RECENT_S; return max(_pmap(lambda e: _sub_mtime(e[2], e[1], e[0] >= t), E), default=0.0)
+
+
+def _fresh(E):
+    """会話の一覧 E のうち直近のものの更新時刻を，いまの実物で読み直した写し．索引を作った後に応答した会話を，打ち切りで落とさない（票 51 の監査 2 回目 軽1）"""
+    t = time.time() - RECENT_S
+    def one(e):
+        try: return (max(e[0], os.path.getmtime(e[2])), *e[1:]) if e[0] >= t else e
+        except OSError: return e
+    return _pmap(one, E)
+
+
+def _max_t(E, f, slack=0.0):
+    """max(f(e))．f(e) は更新時刻 e[0] + slack を超えない．新しい順に見て，残りが追い越せない所で打ち切る：
+    終わった会話 約 570 件の末尾を全て開き，PC の起動の直後の 5 テーマの調べに 671 秒かかった（12/29．届け出 31261b62）"""
+    m = 0.0
+    for e in sorted(E, key=lambda e: -e[0]):
+        if e[0] + slack <= m: break
+        m = max(m, f(e))
     return m
 
 
@@ -6732,14 +6795,21 @@ def _conv_index(tnow):
         if k not in RC: RC[k] = nf(root_of(c) or c)
         return RC[k]
     _cwds_sync(); convs = {}  # 所属テーマ → [(更新時刻, sid, 記録, cwd)]．アーカイブ済み・交代で退いた会話も「最後に動いた時刻」には数える
-    for p in glob.glob(os.path.join(transcripts_root(), "*", "*.jsonl")):
-        sid = os.path.basename(p)[:-6].lower()
-        if not UUID_RE.match(sid): continue
-        try: mt = os.path.getmtime(p)
+    try:
+        with os.scandir(transcripts_root()) as it: D = [e.name for e in it if e.is_dir()]  # 並べ替えない：同じ会話の記録が 2 か所にある時は，フォルダの一覧の順で先のものを選ぶ
+    except OSError: D = []
+    N = []
+    for d_ in D:
+        try: L = _ls_jsonl(os.path.join(transcripts_root(), d_))
         except OSError: continue
-        if mt < tnow - 2 * 86400: continue
-        n = _RD[0]; cwd = _jsonl_cwd(p)
-        if cwd: convs.setdefault(rt_(cwd), []).append((mt, sid, p, cwd))
+        N += [(os.path.join(transcripts_root(), d_, f), s_) for f, s_ in L if UUID_RE.match(f[:-6].lower()) and s_.st_mtime >= tnow - RECENT_S]
+    def mt_(x):
+        try: return os.path.getmtime(x[0])
+        except OSError: return None
+    for (p, s_), mt in zip(N, _pmap(mt_, N)):
+        if mt is None: continue
+        n = _RD[0]; cwd = _cwd_ls(p, s_)
+        if cwd: convs.setdefault(rt_(cwd), []).append((mt, os.path.basename(p)[:-6].lower(), p, cwd))
         elif _RD[0] != n: convs.setdefault(None, []).append((p, _RD[1]))  # 読めなかった記録
     _cwds_sync(); return nf, rt_, convs
 
@@ -6751,16 +6821,16 @@ def _theme_entries(r, nf, rt_, convs, gone=None):
     # フォルダ名は日本語の名前で衝突するので cwd で照合する（再監査 R03）
     n = _RD[0]; d_ = theme_transcript_dir(r); bad = {p: e for p, e in convs.get(None, []) if p in _CWD_OF}; shared = any(nf(x) != nf(r) and _slug(x) == _slug(r) for x in _MG_PATHS)  # 別のフォルダの読めない記録は，持ち主が分かるものだけを調べる
     if gone is not None and _RD[0] != n: raise _RD[1]
-    try: L = os.listdir(d_) if d_ else []
+    try: L = _ls_jsonl(d_) if d_ else []
     except OSError as e:
         if gone is not None: raise
         L = []
-    for f in L:
+    for f, s_ in L:
         k_ = f[:-6].lower(); q = os.path.join(d_, f)
-        if not f.endswith(".jsonl") or k_ in have or not UUID_RE.match(k_): continue
+        if k_ in have or not UUID_RE.match(k_): continue
         try:
-            n = _RD[0]; c_ = _jsonl_cwd(q)
-            if c_ and rt_(c_) == nf(r): E.append((os.path.getmtime(q), k_, q, c_)); have.add(k_); bad.pop(q, None)
+            n = _RD[0]; c_ = _cwd_ls(q, s_)
+            if c_ and rt_(c_) == nf(r): E.append((os.path.getmtime(q) if s_.st_mtime >= time.time() - RECENT_S else s_.st_mtime, k_, q, c_)); have.add(k_); bad.pop(q, None)
             elif c_: shared = True; bad.pop(q, None)
             elif _RD[0] != n: bad[q] = _RD[1]
         except FileNotFoundError: pass
@@ -6780,7 +6850,15 @@ def _theme_entries(r, nf, rt_, convs, gone=None):
 def _pick_conv(E, gone):
     """担当の会話：退いた会話を除き，隠していない会話を優先し，最後の発言が最も新しいもの（更新時刻は窓の終了で一斉に進む）"""
     live = [e for e in E if e[1] not in gone]
-    return max([e for e in live if not _hidden(e[2], e[1])] or live or E, key=lambda e: (min(e[0], last_activity(e[2])), e[1]))
+    def top(L, ok):  # 新しい順に見て，更新時刻が今の最良の時刻より古くなれば打ち切る（同じ時刻は会話 ID で決まるので続ける）
+        best = None
+        for i, e in sorted(enumerate(L), key=lambda x: -x[1][0]):
+            if best and e[0] < best[0][0]: break
+            if not ok(e): continue
+            k = (min(e[0], last_activity(e[2])), e[1], -i)  # 同じ会話の記録が 2 か所にあれば，一覧で先のもの
+            if best is None or k > best[0]: best = (k, e)
+        return best and best[1]
+    return top(live, lambda e: not _hidden(e[2], e[1])) or top(live or E, lambda e: True)
 
 
 def orphan_targets(tnow=None):
@@ -6805,7 +6883,7 @@ def orphan_targets(tnow=None):
         except Exception: continue  # 1 テーマの破損で見張りを止めない
         E = _theme_entries(r, nf, rt_, convs)
         if not E: continue  # 記録が無いテーマ（まだ始めていない）は対象外
-        last = max(max(e[0] for e in E), max(_sub_mtime(e[2], e[1]) for e in E))
+        last = max(max(e[0] for e in E), _subs_mtime(E))
         if tnow - last < quiet: continue  # 親か内部エージェントのどれかが動いているなら対象外
         gone = _rot_retired() if gone is None else gone
         pend = _pending_all() if pend is None else pend
@@ -6845,7 +6923,7 @@ def _orphan_tick(st, log):
         if gui_busy() or not screen_usable(): jsave(ACCT_F, st); return  # 画面が使えるまで待つ（次の周回．回数に数えない）
         O[os.path.normcase(x["root"])] = o
         t_ = o["t"]; o["n"] += 1; o["t"] = tnow; jsave(ACCT_F, st); m = orphan_resume(x)
-        if _pf_held(m, o): o["n"] -= 1; o["t"] = t_
+        if _pf_held(m, o) or _gui_lost(m): o["n"] -= 1; o["t"] = t_
         elif "記録が一度もできない" in m and "交代元の会話へ" not in m and o.get("w", 0) < ORPHAN_WIN_N: o["n"] -= 1; o["w"] = o.get("w", 0) + 1  # 窓の側の失敗：窓が直った後の再開の回数を残す．指示文が交代元へ入った時は窓が動いているので数える（監査 72-低3）（12/28 灯火は仮想メモリの不足で 3 回を使い切った）
         jsave(ACCT_F, st); log.append(f"孤立したテーマを検知：{os.path.basename(x['root'])}（作業票があるのに会話が {x['quiet_s'] // 60} 分動いていない．最後の会話 {x['sid'][:8]}）→ {m}")
         return
@@ -6954,7 +7032,7 @@ def _limit_tick(st, log):
         if _pf_held(m, o): o[ck] -= 1
         elif "再開した" in m or "：成立" in m: o["n"] = 99; slots -= 1
         elif "引き継ぐ" in m and "受領なし" in m: slots -= 1  # 受領待ちの引き継ぎも 1 つの会話を動かす（監査-低5）．未成立・失敗は動かしていないので数えない（監査 V-wip22b-3）
-        elif "：未成立（画面は " in m and "が使用中" in m: o[ck] -= 1
+        elif _gui_lost(m): o[ck] -= 1
         elif "時間切れ（PC の負荷）" in m and o.get("slow", 0) < 10: o[ck] -= 1; o["slow"] = o.get("slow", 0) + 1
         if early and o.get("n0", 0) >= 5 and o.get("n", 0) < 5: log.append(f"早い解除による再開は 5 回失敗した：{sid[:8]} は記録の解除時刻まで待つ")
         jsave(ACCT_F, st)
