@@ -69,6 +69,48 @@ def _cfg_refresh(log=None):
         _CFG_MT[0] = mt; return
     _CFG_MT[0] = mt; CFG.clear(); CFG.update(new)
     if log is not None: log.append("設定の変更を検出：読み直した")
+
+
+if "PythonSoftwareFoundation" in os.environ.get("PYTHONUSERBASE", ""): del os.environ["PYTHONUSERBASE"]  # Store 版が自分の環境に足す値．子の Store 版でない Python が Store 版の部品を先に読む（Store 版の子は自分で足し直す）
+_PY_OK = {}  # 確かめた Python → [更新時刻と大きさ, 使えるか, 確かめ直す時刻]
+
+
+def _py_runs(q, code="import psutil", wait=30):
+    """その Python が実際に動くか．時間切れ・資源の不足も False（移るのを 1 時間後へ延ばすだけで，今の Python は動き続ける）"""
+    try: return subprocess.run([q, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=wait, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode == 0
+    except (subprocess.TimeoutExpired, OSError, ValueError): return False
+
+
+def _py_ready(q):
+    """動くと確かめた結果を，ファイルが変わるまで覚える．動かなければ 1 時間後に確かめ直す"""
+    try: st_ = os.stat(q); k = (st_.st_mtime_ns, st_.st_size)
+    except OSError: return False
+    v = _PY_OK.get(q)
+    if not v or v[0] != k or (not v[1] and time.time() >= v[2]): v = _PY_OK[q] = [k, _py_runs(q), time.time() + 3600]
+    return v[1]
+
+
+def _py_cfg_prob():
+    """設定 python を書いたのに Store 版のまま動いている理由（無ければ空）．黙って移らないと，利用者は移ったと思い込む（監査 patch4-低4）"""
+    p = CFG.get("python")
+    if not p or "windowsapps" not in (sys.executable or "").lower() or _py() != sys.executable: return ""
+    if not isinstance(p, str) or not os.path.isabs(p) or "windowsapps" in p.lower(): w = "Store 版でない python.exe の完全なパスでない"
+    elif not os.path.isfile(os.path.join(os.path.dirname(p), re.split(r"[\\/]", sys.executable)[-1])): w = "そのファイルが無い"
+    elif not os.path.isfile(os.path.join(os.path.dirname(p), "Lib", "site-packages", "psutil", "__init__.py")): w = "その Python の Lib/site-packages に psutil が無い（venv の python.exe は使えない．元の Python を書く）"
+    else: return ""  # 起動の失敗は資源の不足でも起きるので，要対処にしない
+    return f"設定 python（{p}）を使えず，Store 版の Python のまま動いている：{w}．~/.aros/config.json の python を直すか消す"
+
+
+def _py(exe=None):
+    """起動に使う Python．Store 版（WindowsApps）は，ファイルを開くたびに Windows のカーネルのメモリを漏らす（12/28 の実測．20261228_kernel_pool.md）．
+    設定 python に Store 版でない python.exe があれば，同じ種類（python・pythonw）をそのフォルダから使う．無ければ今のまま"""
+    exe = exe or sys.executable; p = CFG.get("python")
+    if not isinstance(p, str) or not os.path.isabs(p) or "windowsapps" in p.lower() or "windowsapps" not in (exe or "").lower(): return exe
+    q = os.path.join(os.path.dirname(p), re.split(r"[\\/]", exe)[-1])
+    ok = os.path.isfile(q) and os.path.isfile(os.path.join(os.path.dirname(p), "Lib", "site-packages", "psutil", "__init__.py")) and _py_ready(q)  # 監視が要る部品が無い・起動できない Python へは移らない
+    return q if ok else exe
+
+
 IS_BODY = os.path.isdir(os.path.join(HERE, "templates", "project"))
 _DEF_HOME = HERE if IS_BODY else None  # テーマの写し（<テーマ>/.aros/aros.py）では設定の home を使う．init が設定の無い PC で設定を作る
 AROS_HOME = os.environ.get("AROS_HOME") or CFG.get("home") or _DEF_HOME                                  # 本体（雛形・共通ライブラリ）
@@ -1023,6 +1065,7 @@ def check(c, root, run_tests=True):
     probs = []; pj = jload(pj_path(root))
     if CFG.get("home") and os.path.normcase(os.path.abspath(root)) == os.path.normcase(os.path.abspath(CFG["home"])):  # 届け出は本体のテーマだけに出す
         probs += [f"不具合の届け出 {o['id']}（{o.get('t')}，{os.path.basename(str(o.get('cwd') or ''))}）：{o['text'][:200]}．内容は他の会話の報告として確かめてから直し，`issue-done {o['id']} <処置>`" for o in issues_open()[:5]]
+        probs += gate_py_probs() + list(filter(None, [_py_cfg_prob()]))
     ch = os.path.join(root, "governance", "CHARTER.md"); t = open(ch, encoding="utf-8").read()
     kinds = {x.get("kind") for x in pj.get("approvals", [])}  # 一度も承認が無い＝雛形からの初回の記入（無断変更ではない）
     if kinds - {"charter", "requirements"}: kinds |= {"charter", "requirements"}  # 種類の無い・不明な古い記録は承認済みとみなし，厳しい側で検出する（監査 C24）
@@ -1404,7 +1447,7 @@ def dashboard():
 def perf(days=1.0):  # 性能監査（env/perf_audit.py）を本体から呼び，結果を共有の perf/ に置いてダッシュボードを作り直す
     if not AROS_HOME: raise Refuse("本体の場所が分からない")
     pa = os.path.join(AROS_HOME, "env", "perf_audit.py"); outd = shared("perf")
-    r = subprocess.run([sys.executable, "-X", "utf8", pa, "--days", str(days), "--out", outd, "--cache", os.path.join(outd, "cache.json")],
+    r = subprocess.run([_py(), "-X", "utf8", pa, "--days", str(days), "--out", outd, "--cache", os.path.join(outd, "cache.json")],
                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600)
     if r.returncode: raise Refuse("性能監査が失敗：" + (r.stderr or "")[-500:])
     dashboard(); return r.stdout
@@ -1435,16 +1478,47 @@ def _rot_lim():  # 受領待ちの票を「生きている」とみなす期間�
     return max(float(os.environ.get("AROS_ROTATE_WAIT", "300")), float(os.environ.get("AROS_ROTATE_TOTAL", "540"))) + 60
 
 
+_ROT = {"d": None, "m": {}, "t": 0.0, "n": 0}  # 交代票の写し {名: [更新時刻 ns, 大きさ, 中身]}・置き場・最後に書いた時刻・書いていない変化の数
+
+
+def _rot_sum(m): return hashlib.sha256(json.dumps(m, ensure_ascii=False, sort_keys=True).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _rot_all():
+    """全ての交代票 [(パス, 中身)]．読むだけに使い，中身を書き換えない（書き換える処理は錠の中で jload する）．読めない票は除き，次の回に読み直す．
+    フォルダの一覧だけで変化を調べ，変わった票だけを開く．写しは 1 つのファイルに残す：PC の起動の直後は 1,414 件を 1 件ずつ開く間，会話の復旧が進まなかった（12/28．20261228_hdd_bottleneck.md）"""
+    f = os.path.join(STATE_DIR, "rot_cache.json"); m = _ROT["m"]
+    if _ROT["d"] != ROT_D:
+        try: m = jload(f); m = {k: v for k, v in m["m"].items() if isinstance(v, list) and len(v) == 3 and isinstance(v[2], dict)} if m.get("d") == ROT_D and m.get("h") == _rot_sum(m["m"]) else {}  # 照合の値が合わない写しは，構文が正しくても使わない（監査 38・39・42 の重大4）
+        except Exception: m = {}  # 無い・壊れている：全て読み直す
+        _ROT.update(d=ROT_D, t=0.0, n=0)
+    new, out, n = {}, [], 0
+    try:
+        with os.scandir(ROT_D) as it: L = [e for e in it if e.name.endswith(".json")]
+    except OSError: L = []
+    for e in L:
+        try:
+            s_ = e.stat(); v = m.get(e.name)
+            if not v or v[0] != s_.st_mtime_ns or v[1] != s_.st_size:
+                v = [s_.st_mtime_ns, s_.st_size, jload(e.path)]; n += 1
+                if not isinstance(v[2], dict): continue
+        except (OSError, ValueError): continue
+        new[e.name] = v; out.append((os.path.join(ROT_D, e.name), v[2]))
+    _ROT["m"] = new; _ROT["n"] += n
+    if _ROT["n"] and (_ROT["n"] >= 20 or time.time() - _ROT["t"] > 600):  # 写しが古くても，次の起動で開く票が少し増えるだけ
+        try: write_atomic(f, json.dumps({"d": ROT_D, "h": _rot_sum(new), "m": new}, ensure_ascii=False)); _ROT.update(t=time.time(), n=0)
+        except Exception: _ROT["t"] = time.time()
+    return out
+
+
 def _same_theme(a, b): return bool(a and b) and norm(a) == norm(b)  # ドライブ名の大文字・小文字の違いを同じフォルダとみなす（12/16：2 枚の票で大小文字が違った）
 
 
 def _rot_waiting(root):
     """root のテーマに受領待ち（pending．期限内）か予約（reserved．期限内）の交代票があるか（監査 1fc4955-中1）"""
     tn = time.time()
-    for q in glob.glob(os.path.join(ROT_D, "*.json")):
-        try: o = jload(q)
-        except Exception: continue
-        if not (isinstance(o, dict) and _same_theme(o.get("root"), root)): continue
+    for q, o in _rot_all():
+        if not _same_theme(o.get("root"), root): continue
         st = o.get("status")
         if st == "pending" and tn - (o.get("t") or 0) <= _rot_lim(): return True
         if st == "reserved" and tn - (o.get("reserved_t") or o.get("t") or 0) <= _RES_TTL: return True
@@ -1458,14 +1532,12 @@ def _rot_issue(rec, rp):
     frm = str(rec.get("from") or "").lower()
     with locked(os.path.join(ROT_D, "_issue")):
         hit = None
-        for q in glob.glob(os.path.join(ROT_D, "*.json")):
-            try: o = jload(q)
-            except Exception: continue
+        for q, o in _rot_all():
             st, of = o.get("status"), str(o.get("from") or "").lower()
-            if st == "accepted" and frm and of == frm and _same_theme(o.get("root"), rec.get("root")): return o  # この会話は既に交代した（別テーマの票は名乗りの取り違えなので返さない．届け出 1be5ee3c・91e32da4 の多重防御）
+            if st == "accepted" and frm and of == frm and o.get("tag") not in _rot_undone() and _same_theme(o.get("root"), rec.get("root")): return dict(o)  # この会話は既に交代した（別テーマの票は名乗りの取り違えなので返さない．届け出 1be5ee3c・91e32da4 の多重防御）
             if st == "reserved" and time.time() - o.get("reserved_t", o.get("t", 0)) <= _RES_TTL and ((frm and of == frm) or _same_theme(o.get("root"), rec.get("root"))): hit = o  # 予約（票 16）も 1 テーマ 1 枚
             if st == "pending" and time.time() - o.get("t", 0) <= _rot_lim() and ((frm and of == frm) or _same_theme(o.get("root"), rec.get("root"))): hit = o
-        if hit: return hit
+        if hit: return dict(hit)
         jsave(rp, rec)
     return None
 
@@ -2322,6 +2394,129 @@ def takeover(tag):
     return "\n".join(out)
 
 
+def _proc_ctime(pid):
+    """処理 pid の作成の時刻（FILETIME）．権限で開けない処理も，処理の一覧（NtQuerySystemInformation）から読む．分からなければ None．
+    門は site-packages を読まない形（python -I -S）で動くので psutil は使えない（監査 0.5.18 の再監査の中1）"""
+    import ctypes
+    try:
+        f = ctypes.WinDLL("ntdll").NtQuerySystemInformation; size = 1 << 20; got = ctypes.c_ulong()
+        if ctypes.sizeof(ctypes.c_void_p) != 8: return None  # 下の位置は 64 ビット版の配置
+        for _ in range(6):
+            buf = ctypes.create_string_buffer(size); rc = f(5, buf, ctypes.c_ulong(size), ctypes.byref(got)) & 0xFFFFFFFF
+            if rc != 0xC0000004: break  # 0xC0000004＝置き場が小さい
+            size = max(size * 2, got.value + 65536)
+        if rc: return None
+        p = 0
+        while p + 88 <= size:
+            if int.from_bytes(buf[p + 80:p + 88], "little") == pid: return int.from_bytes(buf[p + 32:p + 40], "little") or None
+            n = int.from_bytes(buf[p:p + 4], "little")
+            if not n: return None
+            p += n
+    except Exception: pass
+    return None
+
+
+def _reused(o, ct, f):
+    """登録 o（ファイル f）の番号を，作成の時刻 ct（FILETIME）の別の処理が使い回しているか．壊れた登録は，登録の更新より 120 秒を超えて後に作られた処理なら使い回しとする"""
+    if o.get("bad"):
+        try: return ct > (os.path.getmtime(f) + 11644473600 + 120) * 10 ** 7
+        except OSError: return False
+    return str(o.get("procStart") or "").isdigit() and abs(int(o["procStart"]) - ct) > 2 * 10 ** 7
+
+
+def _sess_live(sid, quiet=120):
+    """会話 sid が動いているか．True：登録（~/.claude/sessions）の処理が生きているか，記録が quiet 秒以内に進んだ．False：どちらも無い．None：調べられない（動いているとみなす側に倒す）．
+    PC の再起動で交代先が消えた後も受領済みの票だけを見て交代元を止め続け，テーマを進める会話が 0 本になった（12/29 届け出 6dbb1161）"""
+    import ctypes
+    s = str(sid or "").lower(); home = os.path.expanduser("~"); d = os.environ.get("AROS_SESS_DIR") or os.path.join(home, ".claude", "sessions")
+    try: names = os.listdir(d)
+    except OSError: return None
+    for n in names:
+        if not n.endswith(".json"): continue
+        try: o = json.load(open(os.path.join(d, n), encoding="utf-8"))
+        except ValueError: o = {"sessionId": s, "pid": n[:-5], "bad": 1}  # 空・書き換えの途中：名前の番号の処理が無いか，登録より後に作られていれば飛ばし，他は判定しない（PC の停止で空の登録が残る）
+        except OSError: continue
+        if not isinstance(o, dict) or str(o.get("sessionId") or "").lower() != s: continue
+        try: pid = int(o.get("pid") or 0)
+        except (TypeError, ValueError): return None
+        if os.name != "nt":
+            try: os.kill(pid, 0); return True
+            except ProcessLookupError: continue
+            except OSError: return True
+        k = ctypes.WinDLL("kernel32", use_last_error=True); k.OpenProcess.restype = ctypes.c_void_p
+        h = k.OpenProcess(0x1000, False, pid)
+        if not h:
+            if ctypes.get_last_error() == 87: continue  # その番号の処理は無い
+            ct = _proc_ctime(pid)  # 権限で開けない処理：再起動の後に別の処理が番号を使うと，消えた会話が動いて見えた（監査 0.5.18 の中1）
+            if ct and _reused(o, ct, os.path.join(d, n)): continue
+            return None if o.get("bad") else True
+        try:
+            code = ctypes.c_ulong(); t = [ctypes.c_ulonglong() for _ in range(4)]; H = ctypes.c_void_p(h)
+            if k.GetExitCodeProcess(H, ctypes.byref(code)) and code.value != 259: continue
+            if k.GetProcessTimes(H, *(ctypes.byref(x) for x in t)) and _reused(o, t[0].value, os.path.join(d, n)): continue
+            return None if o.get("bad") else True
+        finally: k.CloseHandle(ctypes.c_void_p(h))
+    root = os.environ.get("AROS_TRANSCRIPTS") or os.path.join(home, ".claude", "projects")
+    for p in glob.glob(os.path.join(glob.escape(root), "*", glob.escape(s) + ".jsonl")):
+        try:
+            if time.time() - os.path.getmtime(p) < quiet: return True
+        except OSError: return None
+    return False
+
+
+def reclaim(tag):
+    """交代元が担当を取り戻す：交代先の処理が動いていない時だけ，票を reclaimed にし，交代先から自分への受領済みの票を作る（交代先が後で開かれても二重に作業しない）．12/29 届け出 6dbb1161
+    どの時点で止まっても，同じ命令のやり直しで続きから終える：逆向きの票が在れば使い回し，元の票は全ての移しが済んだ最後に reclaimed にする．それまで門は交代元を止めて reclaim を案内し続ける（監査 0.5.18 の中2・低3，再監査の低3）"""
+    rp = os.path.join(ROT_D, re.sub(r"[^A-Za-z0-9]", "", tag) + ".json")
+    if not os.path.exists(rp): raise Refuse(f"交代票 {tag} が無い")
+    me = str(caller_session() or "").lower()
+    if not me: raise Refuse("呼び出し元の会話を特定できない（門の記録が無い）")
+    with locked(os.path.join(ROT_D, "_issue")), locked(rp):
+        r = jload(rp); to = str(r.get("to") or "").lower()
+        if r.get("status") != "accepted" or str(r.get("from") or "").lower() != me: raise Refuse(f"交代票 {tag} は，この会話を交代元とする受領済みの票ではない")
+        if not to: raise Refuse(f"交代票 {tag} に交代先の記録が無い")
+        al = [o for _, o in _rot_all() if o.get("status") == "accepted"]; acc = [o for o in al if str(o.get("from") or "").lower() == to]
+        un = {o["reclaim_of"] for o in al if o.get("reclaim_of")}  # 取り戻しの途中の票は，交代済みの証拠に使わない
+        if [o for o in al if str(o.get("from") or "").lower() == me and o.get("tag") != tag and o.get("tag") not in un]: raise Refuse("この会話は別の交代票で既に交代している．担当はその先の会話")
+        half = next((o for o in acc if o.get("reclaim_of") == tag and str(o.get("to") or "").lower() == me), None)  # 前の取り戻しが 2 枚の票を書く間に止まった：逆向きの票を使い回して続きから行う（両方の会話が互いに止まるのを防ぐ）
+        if [o for o in acc if o is not half]: raise Refuse(f"交代先 {to[:8]} は更に別の会話へ交代している．担当はその先の会話")
+        if _pending_from(me): raise Refuse("この会話の続きを新しい会話へ引き継いでいる途中（監視が送った）．二重にしないため，この会話は何もせずに終える")
+        if _pending_from(to): raise Refuse(f"交代先 {to[:8]} の続きを新しい会話へ引き継いでいる途中．二重にしないため，この会話は何もせずに終える")
+        lv = False if half else _sess_live(to)  # 逆向きの票が在れば交代先は既に道具を使えない：動いていても続きを行う（両方が止まったままになるのを防ぐ）
+        if lv is not False: raise Refuse(f"交代先 {to[:8]} は" + ("動いている" if lv else "動いているかを調べられない") + "．担当は移さない")
+        nt = half["tag"] if half else "C" + os.urandom(4).hex(); t = time.time()
+        while not half and os.path.exists(os.path.join(ROT_D, nt + ".json")): nt = "C" + os.urandom(4).hex()
+        if not half: jsave(os.path.join(ROT_D, nt + ".json"), {"tag": nt, "from": to, "to": me, "root": r.get("root"), "t": t, "status": "accepted", "accepted_t": t, "aros": r.get("aros"), "reclaim_of": tag, "fin": True})
+    out = [f"取り戻した：交代票 {tag}（以後 {to[:8]} の道具は拒否される）．この会話で作業を続ける"]
+    def retry(f):  # ウイルス検査などの一時の失敗はその場でやり直す．続く失敗は知らせて先へ進む：ここで止まると，門が両方の会話を止めたままになり，壊れたファイルも直せない（監査 0.5.18 v3 の中1）
+        for i in range(3):
+            try: return f(), None
+            except Exception as e: er = f"{type(e).__name__}: {e}"[:200]
+            if "locked" in er: break  # DB の錠は 1 回で 30 秒待っている：重ねると命令の時間切れ（120 秒）で最後まで進めない
+            if i < 2: time.sleep(0.5)
+        return None, er
+    km = None
+    def keep():
+        nonlocal km
+        km, left, put_ok = _keep_move_all([to], me, r.get("root"))
+        if left or not put_ok: raise OSError("移し残しがある")
+    if retry(keep)[1]: km = f"続行の印（keep-running）を移し切れない：続ける作業があれば，この会話の印が在るかを確かめ，無ければ置く．テーマの .claude/keep-running の owner が {to} のままなら，この会話 {me} に書き換える"
+    if km: out.append(km)
+    for af in glob.glob(os.path.join(transcripts_root(), "*", me, "archived.json")):  # 一覧に戻す
+        try: os.remove(af)
+        except OSError as e: out.append(f"一覧へ戻せなかった：{e}")
+    root = r.get("root")
+    if root and os.path.exists(pj_path(root)):
+        def own(): c = db(root); c.execute("update task set owner=? where status='doing' and owner=?", (me, to)); ev(c, 0, "reclaim", f"{tag} {to}→{me}")
+        er = retry(own)[1]
+        if er: out.append(f"作業票の所有者を移せない（{er}）：原因を直す．doing の票の所有者は {to[:8]} のままなので，完了は done <票> --force \"<理由>\" で行う（--force は成果物の変化の検査も省くので，判定の間は成果物を書き換えない）")
+        er = retry(lambda: write_now(db(root), root, fresh=True))[1]
+        if er: out.append(f"management/NOW.md を更新できない（{er}）：原因を直してから handoff を書く")
+    x, er = retry(lambda: spawn_archive(to)); out.append(x or f"交代先 {to[:8]} をアーカイブできない（{er}）")
+    with locked(rp): r = jload(rp); r.update(status="reclaimed", reclaimed_t=time.time(), why=f"交代先 {to[:8]} の処理が動いていないので交代元が取り戻した（{nt}）"); jsave(rp, r)  # 最後に書く
+    return "\n".join(out)
+
+
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -2334,9 +2529,8 @@ def _pending_from(sid, ttl=None):
 def _pending_all(ttl=None):
     """受領待ちの交代票の交代元の集合．多くの会話を調べる時は 1 回だけ作って使い回す（12/24：会話ごとに 921 枚の票を開き直し，孤立の走査 1 回に 150 秒と Defender の負荷を生んだ）"""
     ttl = _rot_lim() if ttl is None else ttl; out = set()
-    for q in glob.glob(os.path.join(ROT_D, "*.json")):
+    for q, o in _rot_all():
         try:
-            o = _rot_o(q)
             if o.get("status") == "pending" and time.time() - o.get("t", 0) < ttl: out.add(str(o.get("from")).lower())
         except Exception: pass
     return out
@@ -2345,11 +2539,8 @@ def _pending_all(ttl=None):
 def _accepted_from(sid):
     s = str(sid or "").lower()
     if not s: return False
-    for q in glob.glob(os.path.join(ROT_D, "*.json")):
-        try:
-            o = jload(q)
-            if str(o.get("from") or "").lower() == s and o.get("status") == "accepted": return True
-        except Exception: pass
+    for q, o in _rot_all():
+        if str(o.get("from") or "").lower() == s and o.get("status") == "accepted" and o.get("tag") not in _rot_undone(): return True
     return False
 
 
@@ -2383,9 +2574,8 @@ def _accepted_live(sid, root):
     受領先の記録が無い・別テーマの票は偽の受領として expired にする（why に理由）．偽の票を信じて孤立したテーマを再開しない誤りを防ぐ"""
     s = str(sid or "").lower(); ok = False
     if not s: return False
-    for q in glob.glob(os.path.join(ROT_D, "*.json")):
-        o = _jload_safe(q)
-        if str(o.get("from") or "").lower() != s or o.get("status") != "accepted": continue
+    for q, o in _rot_all():
+        if str(o.get("from") or "").lower() != s or o.get("status") != "accepted" or o.get("tag") in _rot_undone(): continue
         to = str(o.get("to") or "").lower()
         hs = glob.glob(os.path.join(glob.escape(transcripts_root()), "*", glob.escape(to) + ".jsonl")) if UUID_RE.match(to) else []
         cw = next((c for c in map(_jsonl_cwd, hs) if c), None)
@@ -2397,14 +2587,18 @@ def _accepted_live(sid, root):
     return ok
 
 
+def _rot_undone():
+    """取り戻しの途中の票：逆向きの受領済みの票が既に在り，まだ reclaimed になっていない元の票の名前．交代元が退いた証拠に使わない．
+    途中で PC が止まると，交代元と交代先の両方が退いたとみなされ，常駐の監視が誰も再開しなかった（監査 0.5.18 v3 の中2）"""
+    return {o["reclaim_of"] for _, o in _rot_all() if o.get("status") == "accepted" and o.get("reclaim_of")}
+
+
 def _rot_retired():
     """担当でなくなった会話の集合：受領済みの票の交代元と，二重の交代の後発の受領者（同じ交代元の票のうち 2 番目以降に受領した側）．
     12/16 磁気：身を引いた後発の会話がフォルダの最新だったため，常駐の監視が利用制限の解除の「続き」をそちらへ送った"""
-    acc = {}
-    for q in glob.glob(os.path.join(ROT_D, "*.json")):
-        try: o = _rot_o(q)
-        except Exception: continue
-        if o.get("status") == "accepted" and o.get("from"): acc.setdefault(str(o["from"]).lower(), []).append(o)
+    acc = {}; un = _rot_undone()
+    for q, o in _rot_all():
+        if o.get("status") == "accepted" and o.get("from") and o.get("tag") not in un: acc.setdefault(str(o["from"]).lower(), []).append(o)
     out = set(acc)
     for os_ in acc.values():
         os_.sort(key=lambda o: o.get("accepted_t", 0))
@@ -2482,10 +2676,14 @@ def _kids_map():
 
 
 def _mcp_marks():
-    """設定（~/.claude.json）にある MCP の接続の起動の命令を見分ける語（汎用の実行役 python・cmd などは除く）"""
+    """設定（~/.claude.json）と，入っているプラグイン（.mcp.json）にある MCP の接続の起動の命令を見分ける語（汎用の実行役 python・cmd などは除く）．
+    12/28：同期されたプラグインの server-pdf を作業と数え，退いた会話を 1 本も終了できず，処理が 900 本を超えた"""
     d = _jload_safe(os.environ.get("AROS_CLAUDE_JSON") or os.path.expanduser("~/.claude.json")); out = set()
+    pl = os.environ.get("AROS_PLUGINS_D") or os.path.expanduser("~/.claude/plugins"); ps = []
+    for f in glob.glob(os.path.join(pl, "synced", "*", "*", ".mcp.json")) + glob.glob(os.path.join(pl, "cache", "*", "*", "*", ".mcp.json")):  # 公開の目録（marketplaces）と捨てた物（.trash）は読まない
+        x = _jload_safe(f); x = x if isinstance(x, dict) else {}; x = x.get("mcpServers", x); ps.append(x if isinstance(x, dict) else {})
     gen = {"python", "python3", "py", "node", "npx", "uv", "uvx", "cmd", "powershell", "pwsh", "bash", "sh", "docker"}
-    for m in [d.get("mcpServers")] + [p.get("mcpServers") for p in (d.get("projects") or {}).values() if isinstance(p, dict)]:
+    for m in [d.get("mcpServers")] + [p.get("mcpServers") for p in (d.get("projects") or {}).values() if isinstance(p, dict)] + ps:
         for v in (m or {}).values():
             if not isinstance(v, dict): continue
             for i, a in enumerate([v.get("command")] + list(v.get("args") or [])):
@@ -2606,7 +2804,7 @@ def spawn_archive(sid):
     base = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
     for fl in ((base | 0x01000000, base) if os.name == "nt" else (0,)):  # 0x01000000＝CREATE_BREAKAWAY_FROM_JOB：Bash のジョブの終了で殺されない（監査 V09-1）
         try:
-            subprocess.Popen([sys.executable, "-X", "utf8", os.path.abspath(__file__), "archive-wait", str(sid)], creationflags=fl, start_new_session=(os.name != "nt"),
+            subprocess.Popen([_py(), "-X", "utf8", os.path.abspath(__file__), "archive-wait", str(sid)], creationflags=fl, start_new_session=(os.name != "nt"),
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
             return f"交代元 {str(sid)[:8]} は記録が静止した後に一覧からアーカイブする"
         except OSError as e: err = e
@@ -2820,6 +3018,41 @@ def _model_w(mo):
 _QSNAP = {"on": False, "from": None, "paths": []}  # 監視の 1 周の間だけ使う，読み終えた記録の一覧
 
 
+def _recent_records(t_from):
+    """t_from 以降に書かれ得る記録（内部エージェントを含む）のパス．<プロジェクト>/<会話>/ の下は，親の記録 <会話>.jsonl が t_from の 1 日前より古ければ開かない．
+    全フォルダの巡回（3,125 個）は，C: の HDD が混む起動の直後に使用率の段だけで 810 秒かかり，5 テーマの復旧を遅らせた（12/28）．絞ると 138 個．
+    内部エージェントの記録が親より後に書かれた例は 679 本中 0（同日の実測）．親の記録が無い・時刻が読めないフォルダは開く"""
+    out, old = [], t_from - 86400
+    def ls(d):
+        try:
+            with os.scandir(d) as it: return list(it)
+        except OSError: return []  # 走査の途中で消えた・読めないフォルダ
+    def isdir(e):
+        try: return e.is_dir()
+        except OSError: return False
+    def walk(d):
+        for e in ls(d):
+            if isdir(e): walk(e.path)
+            elif e.name.endswith(".jsonl"): out.append(e.path)
+    for d in ls(transcripts_root()):
+        if not isdir(d):
+            if d.name.endswith(".jsonl"): out.append(d.path)
+            continue
+        mt, sub = {}, []
+        for e in ls(d.path):
+            if isdir(e): sub.append(e)
+            elif e.name.endswith(".jsonl"):
+                out.append(e.path)
+                try: mt[e.name[:-6]] = e.stat().st_mtime
+                except OSError: pass
+        for e in sub:
+            new = mt.get(e.name, old) >= old
+            try: new = new or e.stat().st_mtime >= old  # 親が古くても，会話のフォルダに子が新しく作られていれば開く（一覧が返す時刻なので，追加の読みは無い．監査 38・39・42 の中6）
+            except OSError: new = True
+            if new: walk(e.path)
+    return out
+
+
 def _quota_events(t_from):
     """全ての記録（内部エージェントを含む）から t_from 以降の応答の (時刻, 重み) を返す．増分で読み，同じ応答の分割行は応答 id で 1 回に数える"""
     out = {}
@@ -2827,7 +3060,7 @@ def _quota_events(t_from):
         for p in _QSNAP["paths"]: out.update({k: v for k, v in _QCACHE[p][1].items() if v[0] >= t_from})
         return list(out.values())
     seen_ = []
-    for p in glob.glob(os.path.join(transcripts_root(), "**", "*.jsonl"), recursive=True):
+    for p in _recent_records(t_from):
         try: sz = os.path.getsize(p); mt = os.path.getmtime(p)
         except OSError: continue
         c = _QCACHE.get(p)
@@ -3226,7 +3459,7 @@ def _stop_ends(stop, pct, thr, lv):
 
 
 def _quota_tick(st, log):
-    """使用率の見張りの 1 周．周の間は記録の一覧を 1 回だけ作る（12/24：3,872 フォルダの一覧を 1 周に何度も作り直し，毎回 30〜55 秒かかった）"""
+    """使用率の見張りの 1 周．停止の印を最後まで見直せた周だけ True を返す．周の間は記録の一覧を 1 回だけ作る（12/24：3,872 フォルダの一覧を 1 周に何度も作り直し，毎回 30〜55 秒かかった）"""
     _QSNAP.update({"on": True, "from": None, "paths": []})
     try: return _quota_tick_body(st, log)
     finally: _QSNAP.update({"on": False, "from": None, "paths": []})
@@ -3253,7 +3486,7 @@ def _quota_tick_body(st, log):
     st["quota_t"] = tnow
     try: _official_tick(st, cur, u8, tnow, log)  # 真値での較正は停止の判定より先（古い換算の誤検知で止めない）
     except Exception as e: log.append(f"公式の使用率の取り込みで例外：{type(e).__name__}: {e}")
-    pct, used, ws, we = quota_usage(st, cur, tnow)
+    _step("公式の値"); pct, used, ws, we = quota_usage(st, cur, tnow); _step("記録の集計")
     q = _qload(QUOTA_F, {}, _quota_f_ok)
     keys = [f"{cur}:{o.get('reset')}" for o in (st.get("limits") or {}).values() if o.get("acct") == cur and o.get("kind") == "five_hour"]
     if used > 0 and any(k not in (q.get("calib_seen") or []) for k in keys):
@@ -3321,8 +3554,8 @@ def _quota_tick_body(st, log):
             sids = _active_latest()
             jsave(QUOTA_STOP, {"acct": cur, "pct": round(100 * wp, 1), "until": wend, "t": tnow, "sids": sids, "kind": "week", "live": bool(lw)})
             log.append(f"週の使用率 {100 * wp:.1f}%（閾値 {100 * wthr:.0f}%．推定の起点 {wst.get('src')}）：全スレッドの活動を止めた．解除 {datetime.datetime.fromtimestamp(wend).strftime('%m/%d %H:%M')} か別のアカウントで再開（{len(sids)} 件）")
-    except Exception as e: log.append(f"週の使用率の見張りで例外：{type(e).__name__}: {e}")
-    jsave(ACCT_F, st)
+    except Exception as e: log.append(f"週の使用率の見張りで例外：{type(e).__name__}: {e}"); jsave(ACCT_F, st); return False
+    jsave(ACCT_F, st); return True
 
 
 def quota_obs(p5, pw=None, wreset=None):
@@ -3691,7 +3924,7 @@ def _pace_tick(st, log):
     """5 分ごと（AROS_PACE_S）に解除の時刻の使用率を見込み，会話を一時停止・再開する．枠の終わり・アカウントの切り替えで印は必ず外す．
     80% の強制停止（_quota_tick）は安全網として残し，その停止中は配分をしない"""
     tnow = time.time(); cur = acct_now()
-    if not cur: return  # アカウントが一時的に読めない（~/.claude.json の書き換えの途中など）周回は何もしない（監査 票23再-中1：全ての印を「替わった」と誤って外さない）
+    if not cur: return False  # アカウントが一時的に読めない（~/.claude.json の書き換えの途中など）周回は何もしない（監査 票23再-中1：全ての印を「替わった」と誤って外さない）
     marks = _pace_marks()
     ex = _pace_exempt(tnow)
     ovr = _quota_override_on("quota_stop")  # 12/22 ユーザー「全セッションフル稼働でいい。上限とか今週は完全に無視。全アカウントで。」：特例の間は配分でも止めない（目標 99% の一時停止もしない）
@@ -3791,8 +4024,39 @@ def _raise_self():
     return ok_
 
 
+_CWDS = {"f": None, "m": {}, "t": 0.0, "n": 0}  # 会話の作業フォルダの写し {記録のパス: [作成時刻 ns, 大きさ, 作業フォルダ]}．会話の一覧を作る処理だけが読み書きする（道具の呼び出しごとの門には負担を足さない）
+
+
+def _cwd_sig(p): s_ = os.stat(p); return getattr(s_, "st_birthtime_ns", None) or s_.st_ctime_ns, s_.st_size
+
+
+def _cwds_sync():
+    """作業フォルダの写しを，初回は読み，増えていれば書く．作業フォルダは記録の先頭で決まり変わらないので，PC の起動の直後に数百件の記録を開かずに済む（票 42）"""
+    f = os.path.join(STATE_DIR, "cwd_cache.json")
+    if _CWDS["f"] != f:
+        try: m = {k: v for k, v in jload(f).items() if isinstance(v, list) and len(v) == 3 and all(type(x) is int for x in v[:2]) and v[2] and isinstance(v[2], str)}
+        except Exception: m = {}  # 無い・壊れている：読み直す
+        _CWDS.update(f=f, m=m, t=0.0, n=0)
+    elif _CWDS["n"] and (_CWDS["n"] >= 20 or time.time() - _CWDS["t"] > 600):
+        if len(_CWDS["m"]) > 20000: _CWDS["m"].clear()  # 溜め続けない
+        try: write_atomic(f, json.dumps(_CWDS["m"], ensure_ascii=False)); _CWDS["n"] = 0
+        except Exception: pass
+        _CWDS["t"] = time.time()
+
+
 @_by_stat
 def _jsonl_cwd(p):
+    if not _CWDS["f"]: return _jsonl_cwd_read(p)
+    try: g = _cwd_sig(p)
+    except OSError: return _jsonl_cwd_read(p)
+    h = _CWDS["m"].get(p)
+    if h and h[0] == g[0] and h[1] <= g[1]: _CWD_OF[p] = h[2]; return h[2]  # 同じ記録に書き足されただけ
+    c = _jsonl_cwd_read(p)
+    if c: _CWDS["m"][p] = [*g, c]; _CWDS["n"] += 1  # 見つからない・読めない結果は残さない
+    return c
+
+
+def _jsonl_cwd_read(p):
     try:
         with open(p, encoding="utf-8", errors="replace") as f:
             for i, ln in enumerate(f):
@@ -3849,11 +4113,10 @@ def account_targets(st, cur, switch_t, active_h=None):
     """前のアカウントで動いていた会話のうち，各フォルダで最新・アーカイブされていない・active_h 時間以内に動いたもの"""
     active_h = float(os.environ.get("AROS_ACCT_ACTIVE_H", "12")) if active_h is None else active_h
     best = {}; lim = time.time() - active_h * 3600; gone = _rot_retired()  # 担当でない会話を最新の選定の前に除く（12/16 磁気の誤送）
-    pend = set()  # 交代票が出ている会話（pending は門の期限 1800 秒以内）は二重に出さない（監査 V11-H1）
-    for q in glob.glob(os.path.join(ROT_D, "*.json")):
+    pend = set(); un = _rot_undone()  # 交代票が出ている会話（pending は門の期限 1800 秒以内）は二重に出さない（監査 V11-H1）．途中の票は先に 1 回だけ集める（票ごとに集めると 1390 枚で 21 秒．監査 0.5.18 v4 の中1）
+    for q, o in _rot_all():
         try:
-            o = jload(q)
-            if o.get("status") == "accepted" or _rot_inflight(o, resend_s=1800): pend.add(str(o.get("from")).lower())
+            if o.get("status") == "accepted" and o.get("tag") not in un or _rot_inflight(o, resend_s=1800): pend.add(str(o.get("from")).lower())
         except Exception: pass
     for p in glob.glob(os.path.join(transcripts_root(), "*", "*.jsonl")):
         sid = os.path.basename(p)[:-6].lower()
@@ -3861,7 +4124,7 @@ def account_targets(st, cur, switch_t, active_h=None):
         try: mt = os.path.getmtime(p)
         except OSError: continue
         if mt < lim or sid in gone: continue  # 古い記録は先頭を読まない（監査 V11-L3）
-        if _hidden(p, sid): continue  # 最新の選定の前に除く（12/23 灯火：窓が落ちた時に隠した会話の更新時刻が一斉に進み，担当の代わりに選ばれて捨てられた）
+        if _hidden(p, sid) or _user_hid(p): continue  # 最新の選定の前に除く（12/23 灯火：窓が落ちた時に隠した会話の更新時刻が一斉に進み，担当の代わりに選ばれて捨てられた）
         mt = min(mt, last_activity(p))  # 会計の行などの書き足しで進む更新時刻でなく，最後の発言の時刻で比べる
         if mt < lim: continue
         cwd = _jsonl_cwd(p)
@@ -3873,6 +4136,8 @@ def account_targets(st, cur, switch_t, active_h=None):
         if time.time() - mt > active_h * 3600 or not os.path.isdir(cwd): continue
         rec = st.get("sess", {}).get(sid)
         old = (rec["acct"] != cur) if rec else (mt < switch_t or 0 < _begun(p) < switch_t)  # 記録の無い会話（監視の前）は切り替えの前に書かれたものを前のアカウントとみなす
+        own = st.get("own") if isinstance(st.get("own"), dict) else {}
+        if old and cur and own.get(sid) == cur and not _ends_in_error(p): continue  # 列から外した後に，今のアカウントで利用者が続けている会話（_promote）．失敗の応答で止まるか，アカウントが再び替われば対象に戻る（票 46）
         if old and sid not in pend and not (_done_after(k, mt, gone=gone) and _skip_note(sid, "アカウントの切り替えの引き継ぎ")): out.append({"sid": sid, "jsonl": p, "cwd": cwd})
     return out
 
@@ -3913,7 +4178,9 @@ def account_handover(t, wait=None, why="アカウントの切り替え"):
              + (("現在の状況と前回の引継ぎは，このフォルダの CLAUDE.md が開始時に読み込む management/NOW.md にある（読み直さない）．" if _now_imported(root, cwd) else
                  "このフォルダの CLAUDE.md・management/NOW.md・management/HANDOFF.md の最後の項を読み，") if root else "")
              + f"前の会話の記録 {src} の末尾（最後のユーザーの発言と，最後に行っていた作業・未完了の作業）を読んで状況を復元し，確認を挟まず続きに着手する．"
-             f"最後のユーザーの発言が届かずに終わっていれば，その発言への対応から始める．（交代票 {tag}）")
+             f"最後のユーザーの発言が届かずに終わっていれば，その発言への対応から始める．"
+             + (f"その前に同じフォルダで止まり，まだ引き継がれていない会話の記録も在る：{'，'.join(str(a_).replace(chr(92), '/') for a_ in t['also'])}．この末尾も読み，未完了の作業を合わせて続ける．" if t.get("also") else "")
+             + f"（交代票 {tag}）")
     try:
         ok_, fmsg = focus_folder(cwd)
         if not ok_:
@@ -4010,8 +4277,8 @@ def _act_t(p):
     return min(os.path.getmtime(p), last_activity(p))
 
 
-def _only_notices(p, at):
-    """at より後の利用者の行が，背景の処理の完了通知（<task-notification>）と道具の結果・仕組みの行だけか．読んだ範囲が at まで届かない・読めない行がある時は False（開き直したとみなす側へ倒す）"""
+def _only_notices(p, at, need=1):
+    """at より後の利用者の行が，背景の処理の完了通知（<task-notification>）と道具の結果・仕組みの行だけか．読んだ範囲が at まで届かない・読めない行がある時は False（開き直したとみなす側へ倒す）．need：要る通知の数（0 なら，隠した時に作成中だった応答が後から付いただけでも True）"""
     n = 0
     try: L = _tail(p, 512 * 1024).split(b"\n")
     except OSError as e: _rd_err(e); return False
@@ -4021,7 +4288,7 @@ def _only_notices(p, at):
             o = json.loads(ln); a = o.get("attachment") if o.get("type") == "attachment" else None; a = a if isinstance(a, dict) and a.get("type") == "queued_command" else None  # 応答中に送られた発言は user の行にならず，ここに残る
             if o.get("type") not in ("user", "assistant") and not a: continue
             t = datetime.datetime.fromisoformat(str(o["timestamp"]).replace("Z", "+00:00")).timestamp()
-            if t <= at + 1: return n > 0
+            if t <= at + 1: return n >= need
             if o["type"] == "assistant" or o.get("isMeta") is True: continue
             u = o.get("toolUseResult")
             if isinstance(u, dict) and ("answers" in u or "plan" in u): return False  # 質問への回答・計画の承認は利用者の操作（監査 72-6）
@@ -4105,9 +4372,8 @@ def tidy_threads(roots=None, dry=False, idle=None):
     idle = TIDY_IDLE if idle is None else idle; out = []; tnow = time.time()
     if roots is None: roots = [t["path"] for t in sdb().execute("select path from themes")]
     pend = set()
-    for q in glob.glob(os.path.join(ROT_D, "*.json")):
+    for q, o in _rot_all():
         try:
-            o = jload(q)
             if _rot_inflight(o, tnow): pend.add(str(o.get("from")).lower())
         except Exception: pass
     gone = _rot_retired(); keep_h = float(os.environ.get("AROS_ACCT_ACTIVE_H", "12")) * 3600
@@ -4138,7 +4404,8 @@ def tidy_threads(roots=None, dry=False, idle=None):
             if sid not in gone and (limit_state(p) or (0,))[0] > tnow - keep_h: continue  # 利用制限で止まり再開を待つ会話（受領の前の交代先を含む）
             if not dry:
                 os.makedirs(os.path.join(sdir, sid), exist_ok=True)
-                jsave(os.path.join(sdir, sid, "archived.json"), {"archived": True, "at": datetime.datetime.now().astimezone().isoformat(timespec="milliseconds"), "by": "aros-tidy"})
+                ap = os.path.join(sdir, sid, "archived.json"); a_ = {k_: v_ for k_, v_ in jload(ap).items() if k_ != "by"} if _user_hid(p) else {"by": "aros-tidy"}  # 利用者が隠した会話は，会計の行で時刻が進んでも利用者の印のままにする（監査 7-中1）
+                jsave(ap, dict(a_, archived=True, at=datetime.datetime.now().astimezone().isoformat(timespec="milliseconds")))
             out.append(f"{nm}：{sid[:8]} をアーカイブ{'し直した' if at is not None else 'した'}")
     return out
 
@@ -4493,6 +4760,63 @@ def _resource_bg():
     _RES_TH = threading.Thread(target=run, daemon=True, name="aros-resource"); _RES_TH.start()
 
 
+def _shell_rows():
+    """全処理の (pid → 親, 名前, 作成時刻)．命令・CPU・メモリは要るものだけ後から読む"""
+    import psutil
+    pp = _ppid_map(); o = {}
+    for p in psutil.process_iter(["name", "create_time"]):
+        if p.info["create_time"] and p.pid in pp: o[p.pid] = (pp[p.pid], (p.info["name"] or "").lower(), p.info["create_time"])
+    return o
+
+
+def _shell_info(pid):
+    """(Claude Code が起動した形か, CPU の累計の秒, コミットの MB)．読めなければ None．形は 2 つ：道具の命令を包むものと，構文解析の補助（指紋で見分ける．12/28 の残り 33 本のうち 28 本）"""
+    import psutil
+    try:
+        p = psutil.Process(pid); c = p.cpu_times(); m = p.memory_info()
+        t = " ".join(p.cmdline()).lower(); return ("-noninteractive" in t and "claude_code_shell" in t) or _is_ps_parser(p), c.user + c.system, getattr(m, "private", m.rss) / 2**20
+    except (psutil.Error, OSError): return None
+
+
+def orphan_shells(rows=None, info=None, tnow=None, age_s=1800.0):
+    """親の会話が終わった後も残る，Claude Code の道具の pwsh の一覧 [(pid, 作成時刻, 経過の秒, CPU の秒, MB)]（12/28：34 本・約 1.35 GB．1 本は 1 コアの約 4 割を使い続けた）．
+    見つけるだけで終わらせない．端末の部品（conhost）でない子を持つものは作業中とみなして除く．親の番号が使い回された場合は，親の作成時刻が子より後なので親は居ないと数える"""
+    rows = _shell_rows() if rows is None else rows; info = info or _shell_info; tnow = tnow or time.time(); out = []
+    busy = {q for q, n, _ in rows.values() if n != "conhost.exe"}
+    for pid, (pp, n, ct) in rows.items():
+        if n not in ("pwsh.exe", "powershell.exe") or tnow - ct < age_s or pid in busy or (pp in rows and rows[pp][2] <= ct): continue
+        i = info(pid)
+        if i and i[0]: out.append((pid, ct, tnow - ct, i[1], i[2]))
+    return sorted(out, key=lambda x: -x[3])
+
+
+def _shell_msg(L):
+    """一覧を 1 行にする．1 コアの 1 割以上を平均で使い続けるものは番号を挙げる"""
+    if not L: return ""
+    hot = [f"{x[0]}（開始 {datetime.datetime.fromtimestamp(x[1]):%m/%d %H:%M}，CPU {x[3]:,.0f} 秒）" for x in L if x[3] >= 0.1 * x[2]]
+    return f"親の会話が終わった pwsh が {len(L)} 本残る（計 {sum(x[4] for x in L) / 1024:.1f} GB）" + ("．CPU を使い続けている：" + "，".join(hot[:5]) if hot else "") + "．終了はユーザーの承認の後（一覧は aros.py orphan-shells）"
+
+
+_SHELLS = {"next": 0.0, "th": None, "last": set()}
+
+
+def _shells_bg(tnow=None):
+    """残った pwsh を 30 分ごとに背景の糸で数え，新しいものが増えた時だけ記録に出す"""
+    import threading
+    tnow = time.time() if tnow is None else tnow
+    if tnow < _SHELLS["next"] or (_SHELLS["th"] is not None and _SHELLS["th"].is_alive()): return False
+    def run():
+        try: L = orphan_shells()
+        except Exception as e: _RES_LOG.append(f"残った pwsh を数えられない：{type(e).__name__}: {e}"); return
+        k = {x[:2] for x in L}
+        if k - _SHELLS["last"]: _RES_LOG.append(_shell_msg(L))
+        _SHELLS["last"] = k
+    th = threading.Thread(target=run, daemon=True, name="aros-shells")
+    try: th.start()
+    except RuntimeError: return False  # 仮想メモリの不足で糸を作れない：次の周回でやり直す
+    _SHELLS["th"] = th; _SHELLS["next"] = tnow + 1800.0; return True
+
+
 _RETIRE = {"next": 0.0, "th": None, "last": None}
 
 
@@ -4522,6 +4846,23 @@ def _retire_bg(tnow=None, every=None):
         _RETIRE["last"] = r
     _RETIRE["th"] = threading.Thread(target=run, daemon=True, name="aros-retire"); _RETIRE["th"].start()
     return True
+
+
+_STEP = {"d": None, "t": 0.0}  # 時間を測っている段の中の区切り {名: 秒の合計}
+
+
+def _step(name):
+    """段の中の，前の区切りからここまでの時間を name に足す．測っていない時は何もしない"""
+    if _STEP["d"] is not None: t = time.monotonic(); _STEP["d"][name] = _STEP["d"].get(name, 0) + t - _STEP["t"]; _STEP["t"] = t
+
+
+def _timed(label, f, log, lim=20):
+    """段 f を動かし，lim 秒を超えたら内訳を 1 行で記録する（12/28：使用率の段 810 秒・本体の段 502 秒の内訳が分からなかった．票 42）"""
+    t0 = time.monotonic(); _STEP.update(d={}, t=t0)
+    try: return f()
+    finally:
+        _step("その他"); d = _STEP["d"]; _STEP["d"] = None; tot = time.monotonic() - t0
+        if tot > lim: log.append(f"{label}の段に {tot:.0f} 秒かかった：" + "，".join(f"{n} {v:.0f} 秒" for n, v in sorted(d.items(), key=lambda x: -x[1]) if v >= 1))
 
 
 def _lap_msg(lap, lim=60):
@@ -4631,7 +4972,20 @@ def account_watch(once=False, interval=None):
         except Exception as e: print(f"{now()} 監視の優先度を通常に上げられない：{type(e).__name__}: {e}", file=sys.stderr)
     st = {}
     log = []
-    if not once: _watch_reload_if_changed()  # 起動時の指紋を基準にする（監査 V15-B4）
+    def usage_():
+        """使用率・書類・配分の段．停止と一時停止の印を見直し終えた時だけ，復旧の段がその印を信じてよい（監査 38・39・42 の重大1）"""
+        good = False
+        try: good = _timed("使用率", lambda: _quota_tick(st, log), log) is True  # 票 18：切り替えの引き継ぎより先に停止の印を外す（受領が門に拒まれない）
+        except Exception as e: log.append(f"5 時間枠の見張りで例外：{type(e).__name__}: {e}")
+        tk("使用率")
+        try: _usage_tick(st, log)  # 使用状況の書類（全アカウント）
+        except Exception as e: log.append(f"使用状況の書類で例外：{type(e).__name__}: {e}")
+        tk("書類")
+        try: good = _pace_tick(st, log) is not False and good  # 票 23：解除の時刻にちょうど目標へ着くよう会話を区切りで一時停止・再開する
+        except Exception as e: good = False; log.append(f"5 時間枠の配分で例外：{type(e).__name__}: {e}")
+        tk("配分")
+        if good: _BOOT["quota"] = True
+    if not once: _boot_since(); _watch_reload_if_changed(); _cwds_sync()  # 起動時の指紋を基準にする（監査 V15-B4）．作業フォルダの写しは，どの段が先に記録を開いても残るよう周回の前に用意する（票 42 の監査 低1）
     while True:
         if not once:
             hd = _watch_holder()
@@ -4649,19 +5003,12 @@ def account_watch(once=False, interval=None):
                 except OSError: pass
                 st = {}
             _cfg_refresh(log)  # 設定の変更（閾値など）を監視の起動し直し無しで効かせる
-            try: _quota_tick(st, log)  # 票 18：切り替えの引き継ぎより先に停止の印を外す（受領が門に拒まれない）
-            except Exception as e: log.append(f"5 時間枠の見張りで例外：{type(e).__name__}: {e}")
-            tk("使用率")
-            try: _usage_tick(st, log)  # 使用状況の書類（全アカウント）
-            except Exception as e: log.append(f"使用状況の書類で例外：{type(e).__name__}: {e}")
-            tk("書類")
-            try: _pace_tick(st, log)  # 票 23：解除の時刻にちょうど目標へ着くよう会話を区切りで一時停止・再開する
-            except Exception as e: log.append(f"5 時間枠の配分で例外：{type(e).__name__}: {e}")
-            tk("配分")
+            late = once or not _BOOT["quota"] and time.monotonic() - _BOOT["t"] > BOOT_S  # 復旧を先にする期限を過ぎた：長い復旧の段に入る前に使用率を見る（監査 38・39・42 の中7）
+            if late: usage_()
             if not once:
                 try: _stale_tick(st, log)  # 保管庫を握る古い本体（届け出 a92b5048）．送信する全ての段より前に見る
                 except Exception as e: log.append(f"保管庫を握る古い本体の見張りで例外：{type(e).__name__}: {e}")
-                try: _main_gone_tick(st, log)  # 本体が消えて閉じた全テーマの窓と会話を戻す（届け出 d4994b32）．切り替えの段は 435 秒かかった実績があるので，その前に見る
+                try: _timed("本体", lambda: _main_gone_tick(st, log), log)  # 本体が消えて閉じた全テーマの窓と会話を戻す（届け出 d4994b32）．切り替えの段は 435 秒，起動の直後の使用率の段は 810 秒かかった実績があるので，その前に見る（票 42）
                 except Exception as e: log.append(f"VS Code の本体の見張りで例外：{type(e).__name__}: {e}")
                 tk("本体")
             if not once:
@@ -4670,6 +5017,13 @@ def account_watch(once=False, interval=None):
                 try: _hung_tick(st, log)
                 except Exception as e: log.append(f"固まった窓の見張りで例外：{type(e).__name__}: {e}")
                 tk("落ちた窓")
+            if not late and _boot_wait(st):  # PC の起動の直後：残りの会話を戻し終えるまで，時間のかかる段を後にする
+                _resource_bg(); m = _lap_msg(lap)  # メモリの見張りは止めない：仮想メモリの不足で復旧が進まない時にこそ要る（票 42 の監査 低2）
+                if m: log.append(m)
+                while _RES_LOG: log.append(_RES_LOG.pop(0))
+                while log: print(f"{now()} {log.pop(0)}", file=sys.stderr)
+                time.sleep(min(interval, 5)); _watch_reload_if_changed(); continue
+            if not late: usage_()
             _account_tick(st, log)
             tk("切り替え")
             try: _rc_tick(st, log)  # 票 19：アカウントに応じて Remote Control を切り替える
@@ -4693,6 +5047,7 @@ def account_watch(once=False, interval=None):
                 while _OFF_LOG: print(f"{now()} {_OFF_LOG.pop(0)}", file=sys.stderr)
                 _resource_bg()  # 背景の糸で回す（周回を止めない）
                 _retire_bg()  # 退いた会話の処理の終了（設定 retire_procs）
+                _shells_bg()  # 親の会話が終わった pwsh を数えて知らせる
                 while _RES_LOG: print(f"{now()} {_RES_LOG.pop(0)}", file=sys.stderr)  # 常駐の記録（account_watch.log）へ出す．log へ積むと出力されずに溜まった（監査 V22-M2）
             tk("公式と資源")
             if time.time() - st.get("tidy_t", 0) >= float(os.environ.get("AROS_TIDY_INTERVAL", "60")):  # 一覧の整理（名前・アーカイブ）を常に保つ
@@ -5336,6 +5691,37 @@ _MG_PATHS = []  # 見張りが知っているテーマの一覧．記録のフ�
 _MG_DB = []  # テーマの一覧を読めないことを知らせた印（読めれば消す）
 
 
+BOOT_S = 600.0  # 設計値：監視の開始からこの秒数だけ復旧を先にする．5 テーマを戻すのに 12/28 は 4 分かかった．その約 2 倍
+_BOOT = {"t": time.monotonic(), "quota": False}  # 監視の開始の時刻・使用率の段を 1 回でも終えたか
+
+
+def _boot_since():
+    """復旧を先にする期限の起点を，この PC の起動の後で監視が最初に始まった時刻にそろえる：監視が起動し直すたびに期限が延びない（監査 38・39・42 の中7）"""
+    f = os.path.join(STATE_DIR, "boot0.json")
+    try:
+        import psutil; b = psutil.boot_time(); t = time.time()
+        try: o = jload(f); same = abs(o["boot"] - b) < 60 and 0 <= t - o["t"]
+        except Exception: same = False  # 無い・壊れている
+        if same: _BOOT["t"] = time.monotonic() - (t - o["t"])
+        else: jsave(f, {"boot": b, "t": t})
+    except Exception: pass  # 分からなければ，この監視の開始から数える
+
+
+def _boot_wait(st):
+    """監視の開始の直後で，使用率を待たずに戻せる会話が残っているか（票 42）．停止の印で待つものは，使用率の段が古い印を外すまで戻せないので数えない．
+    消えたテーマをまだ調べられていない間（vslost）も待つ．窓が使えず先の時刻まで試さないものは数えない（票 42 の監査 中1・低2）"""
+    if _BOOT["quota"] or time.monotonic() - _BOOT["t"] > BOOT_S or _MG_HOLD or st.get("vsstale") or CFG.get("main_gone_recover") is False: return False
+    if st.get("vslost"): return True
+    Q = st.get("vsgone"); lim = time.time() + MG_GRACE_S + 30  # 検知の直後の待ち（120 秒）は含め，画面を使わない保留（300 秒先）は含めない
+    return isinstance(Q, dict) and any(isinstance(o, dict) and not o.get("wait_quota") and not o.get("n") and (o.get("next") or 0) <= lim for o in Q.values())
+
+
+def _pc_restarted(seen):
+    """最後の観測の後に PC が起動し直されたか．分からなければ False"""
+    try: import psutil; return psutil.boot_time() > seen
+    except Exception: return False
+
+
 def _main_gone_tick(st, log, tnow=None):
     """窓のあるテーマごとに本体の PID・作成時刻を覚え，本体が消えたら，直前まで動いていたテーマの窓と会話を 1 周に 1 件ずつ戻す．
     人が窓を 1 つ閉じた時は本体が残るので何もしない．本体ごと閉じた時は落ちた時と記録で区別できないため，動いていた会話が無ければ何もしない．config の main_gone_recover=false で止められる"""
@@ -5370,7 +5756,7 @@ def _main_gone_tick(st, log, tnow=None):
     except Exception:  # 窓を読めない間も，新しい本体を処理の一覧から覚え，次の消失を数える．テーマとの対応と復旧は，窓を読めるまで待つ
         if keep_(_code_mains()): jsave(ACCT_F, st)
         raise
-    pids = {pid for _, pid in wins}; made = {}
+    _step("本体と窓"); pids = {pid for _, pid in wins}; made = {}
     for pid in pids:
         c = _proc_created(pid)
         if c and c[0].startswith("code"): made[pid] = c[1]
@@ -5404,7 +5790,7 @@ def _main_gone_tick(st, log, tnow=None):
     idx = gone = None
     if L:
         if dirty: jsave(ACCT_F, st)  # 消失の回数・対象と，新しい本体の観測は，復旧の対象を調べる前に残す．調べる処理が落ち続けても回数は正しく増え，次の周回で続きから調べる（監査 37-重大2）
-        act, rest, err = [], [], {}; idx, gone = (_conv_index(tnow), _rot_retired()) if rec_on else (None, None)
+        act, rest, err = [], [], {}; _step("本体と窓"); idx, gone = (_conv_index(tnow), _rot_retired()) if rec_on else (None, None); _step("会話の一覧")
         for k, o in L.items() if rec_on else ():
             nm = os.path.basename(o["root"].rstrip("/\\"))
             try: x = _theme_conv(o["root"], idx, gone)
@@ -5414,7 +5800,7 @@ def _main_gone_tick(st, log, tnow=None):
                 o["err"] = 1; continue
             old = o["t"] - o["seen"] > MG_KEEP_S
             run = x and not old and x["last"] >= o["seen"] - (MG_KEEP_S if _keep_marked(x["sid"]) else MG_ACTIVE_S)
-            if run: q = Q.get(k) or {"root": o["root"], "n": 0}; q.update(t=o["t"], seen=o["seen"], next=o["t"] + MG_GRACE_S); Q[k] = q; act.append(nm)
+            if run: q = Q.get(k) or {"root": o["root"], "n": 0}; q.update(t=o["t"], seen=o["seen"], next=o["t"] + (0 if _pc_restarted(o["seen"]) else MG_GRACE_S)); Q[k] = q; act.append(nm)
             else: rest.append(nm)
         if act or rest or not err: log.append("VS Code の本体が消えた：" + ("戻す＝" + "，".join(act) if act else "動いていた会話が無いので何もしない" if rec_on else "復旧の設定が切ってあるので戻さない") + ("．戻さない（会話は動いていなかった）＝" + "，".join(rest) if act and rest else ""))
         st.pop("vslost", None); dirty = True
@@ -5428,8 +5814,9 @@ def _main_gone_tick(st, log, tnow=None):
     if not rec_on or st.get("vsstale"): return  # 保管庫が握られている間は，窓を開いても欄が白い（届け出 a92b5048）
     due = sorted((k for k, o in Q.items() if tnow >= o["next"]), key=lambda k: (not _prio(Q[k]["root"]), Q[k]["t"], k))
     if not due: return
+    _step("会話を調べる")
     if idx is None: idx, gone = _conv_index(tnow), _rot_retired()
-    pend = _pending_all(); marks = _pace_marks(); paced = {str(s).lower() for s in marks} | {idx[1](o["cwd"]) for o in marks.values() if o.get("cwd")}
+    pend = _pending_all(); _step("会話の一覧"); marks = _pace_marks(); paced = {str(s).lower() for s in marks} | {idx[1](o["cwd"]) for o in marks.values() if o.get("cwd")}
     def drop(k, why): del Q[k]; jsave(ACCT_F, st); log.append(f"{os.path.basename(k)} の復旧：{why}")
     for k in due:
         o = Q[k]; w = here.get(k)
@@ -5446,16 +5833,21 @@ def _main_gone_tick(st, log, tnow=None):
         if x["reply"] > ref: drop(k, "会話は既に動いている"); continue
         if x["sid"] in pend or (x["last"] > ref and tnow - x["last"] < 300): continue  # 受領待ちの交代・利用者の送信の直後：次の周回で見直す
         hold = os.path.exists(QUOTA_STOP) or k in paced or x["sid"] in paced or x["sid"] in (st.get("limits") or {})
+        if hold and not _BOOT["quota"]:  # 停止の印は PC が落ちる前の古いものかもしれない：使用率の段が見直すまで列に残す（外すと誰も戻さない）
+            if not o.get("wait_quota"): o["wait_quota"] = True; jsave(ACCT_F, st)
+            continue
+        if o.pop("wait_quota", None): jsave(ACCT_F, st)
         only = "配分・利用制限で停止中．再開はその見張りが行う" if hold else "利用者の返答を待っている会話" if _awaits_user(x["jsonl"]) else ""
         if only and w: drop(k, f"窓は戻っている（{only}）"); continue
         if _idle_s() < 5 or gui_busy() or not screen_usable(): return  # 画面が使えるまで待つ（回数に数えない）
-        o["n"] += 1; o["next"] = tnow + MG_RETRY_S; jsave(ACCT_F, st)  # 外部の操作の前に保存する（周回は状態を読み直す）
+        _step("会話を調べる"); o["n"] += 1; o["next"] = tnow + MG_RETRY_S; jsave(ACCT_F, st)  # 外部の操作の前に保存する（周回は状態を読み直す）
         if only:
             try: ok_, why = focus_folder(x["root"])
             finally: gui_release()
             why = f"窓だけを開いた（{only}）" if ok_ else why
         else:
             why = orphan_resume(x, MG_WHY); ok_ = any(m in why for m in ("：成立．", "交代済み", "受領済み", "続けている", "送り直す）"))
+        _step("窓と会話の再開")
         if ok_: drop(k, why)
         else:
             o["why"] = why[:300]; o["next"] = time.time() + MG_RETRY_S; n_ = o["n"]
@@ -5752,6 +6144,7 @@ def _watch_reload_if_changed():
         try:
             h = sha_norm(os.path.abspath(__file__))
             if _WATCH_SRC is None: _WATCH_SRC = h; return
+            if os.path.normcase(_py()) != os.path.normcase(sys.executable or _py()): h += "|" + _py()  # 設定 python が入った・Store 版で起動された：コードの更新と同じ手順で，Store 版でない Python へ移る（票 38 の監査-中1）
             if h == _WATCH_SRC: _WATCH_NEW = None; return
             if h in _WATCH_TRY and time.time() < _WATCH_TRY.get("until", 0): return  # 失敗した版は間を置いて試し直す（計 3 回まで）
             if _WATCH_NEW != h: _WATCH_NEW = h; return  # 次の周期も同じ指紋なら起動し直す
@@ -5763,14 +6156,14 @@ def _watch_reload_if_changed():
                 if old_.poll() is None: old_.kill(); return
             except Exception: return
             del _WATCH_TRY["child"]
-        print(f"{now()} コードの更新を検出：起動し直す", file=sys.stderr)
+        print(f"{now()} {'使う Python の変更' if '|' in h else 'コードの更新'}を検出：起動し直す", file=sys.stderr)
         env = {k: v for k, v in os.environ.items() if not k == "AROS_SESSION" or not v.startswith("acct-watch-")}; two = nt and _watch_can_wait()
         if two:
             env["AROS_WATCH_READY"] = str(os.getpid())
             try: os.remove(rf)  # 前の子の pid を今の子の準備と誤らない
             except OSError: pass
         else: release()
-        argv = [sys.executable] + list(sys.orig_argv[1:]) if hasattr(sys, "orig_argv") else [sys.executable, "-X", "utf8", os.path.abspath(__file__), "account-watch"]
+        argv = [_py()] + list(sys.orig_argv[1:]) if hasattr(sys, "orig_argv") else [_py(), "-X", "utf8", os.path.abspath(__file__), "account-watch"]
         base = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0); child = None
         for fl in ((base | 0x01000000, base) if nt else (0,)):  # タスクのジョブから外す（親の終了で子が終わらない．監査 V15-B3）．ジョブが許さなければ外さずに起動
             try: child = subprocess.Popen(argv, env=env, cwd=os.getcwd(), close_fds=True, creationflags=fl); break
@@ -5801,6 +6194,11 @@ def _watch_reload_if_changed():
             try: child.wait(10); dead = True; break
             except Exception as e: err = err or f"{type(e).__name__}: {e}"; time.sleep(1)
         if not dead: _WATCH_TRY["child"] = child; print(f"{now()} 起動の途中の子（pid {child.pid}）が終わったと確かめられない：{err}", file=sys.stderr)
+    if "|" in h:  # 設定 python での起動に失敗：6 時間は今の Python を使う．コードの更新が，壊れた Python のために止まらない（票 38 の再監査-中1）
+        q = h.split("|", 1)[1]; _PY_OK[q] = [(_PY_OK.get(q) or [None])[0], False, time.time() + 21600]; _WATCH_NEW = None
+        print(f"{now()} 設定 python（{q}）で起動し直せない（{'子を起動できない' if child is None else f'子が終了 {rc}' if rc is not None else '時間切れ'}．Python か新しい版のコードの失敗）：6 時間は今の Python のまま続ける", file=sys.stderr)
+        if nt and not globals().get("_ACCT_MUTEX"): _watch_retake(child, dead, sent, pf)
+        return
     _WATCH_TRY[h] = _WATCH_TRY.get(h, 0) + 1; again_ = _WATCH_TRY[h] < 3; gap = 3600 if late else 600  # 時間切れは待つ間（既定 15 分）見張りが止まるので，間を長くとる
     print(f"{now()} 起動し直しを確かめられない：旧版のまま続ける（{'子を起動できない' if child is None else f'子が終了 {rc}' if rc is not None else '子の起動を待つ時間切れ'}．{f'{gap // 60} 分後に試し直す' if again_ else 'この版では試し直さない'}）", file=sys.stderr)
     _WATCH_NEW = None
@@ -5861,6 +6259,85 @@ def _jsonl_t0(p):
     return os.path.getctime(p)
 
 
+def _user_hid(p):
+    """利用者が一覧から隠した会話の記録か．一覧の整理（tidy_threads）が「最新でない」として自動で退けた会話は数えない：引き継ぎを待つ会話も退けられ，黙って消えた（票 43 の監査 6-重大1）"""
+    if not p: return False
+    d, sid = os.path.dirname(p), os.path.basename(p)[:-6].lower(); at = _archived_at(d, sid)
+    try: return at is not None and not _archived_by_tidy(d, sid) and (_hidden(p) or _only_notices(p, at, need=0))  # 隠した後に完了通知への応答・作成中だった応答が付いただけなら，利用者が隠したまま（票 46．監査 8-低3）
+    except OSError: return False
+
+
+_OWN = "列に残した後に自分で応答している"
+
+
+def _off(x):
+    """列の項 x を引き継がない理由（無ければ ""）"""
+    if _user_hid(x.get("jsonl")): return "利用者が一覧から隠した"
+    if _accepted_from(x["sid"]): return "別の票で交代した"
+    if x.get("keep_t") and x.get("jsonl") and _last_reply_t(x["jsonl"]) > x["keep_t"]: return _OWN
+    q, p = x.get("sw_t"), x.get("jsonl")  # 切り替えの後に利用者が続きを打って応答が付いた会話は，後継を作ると二重になる．遅れた応答だけ・失敗で止まった会話は引き継ぐ（監査 11-中3）
+    if isinstance(q, (int, float)) and p and os.path.exists(p) and _last_reply_t(p) > q and _resumed_by_user(p, q) and not _ends_in_error(p): return _OWN
+    return ""
+
+
+def _promote(st, Q, log=None):
+    """列 Q から，引き継がない会話（_off）を外して返す．外した会話にまとめてあった記録が在れば，その最新の会話を代わりの項にする（一緒に消さない．監査 6-中3・低4・低5）"""
+    if not isinstance(st.get("also"), dict): st["also"] = {}  # 壊れた形で周回を止めない（監査 6-低6）
+    al = st["also"]; out = []; ids = {x["sid"] for x in Q}
+    for x in Q:
+        why = _off(x)
+        if why:
+            L = sorted(_also_of(st, x["sid"]), key=lambda a: _act_t(a[0])); al.pop(x["sid"], None)
+            if log is not None: log.append(f"引き継がない：{x['sid'][:8]} は{why}")
+            if why == _OWN and _resumed_by_user(x["jsonl"], x.get("keep_t") or x["sw_t"]): st["own"] = dict(list((st["own"] if isinstance(st.get("own"), dict) else {}).items())[-99:], **{x["sid"]: st.get("acct")})  # 30 分ごとの積み直しが再び引き継がないよう覚える（票 46．監査 8-中1）
+            if not L: continue
+            p, kt = L.pop(); k = os.path.basename(p)[:-6].lower()
+            if L: al[k] = _also_of(st, k) + L
+            if k in ids: continue
+            ids.add(k); x = {"sid": k, "jsonl": p, "cwd": x.get("cwd"), "n": 0, "acct": x.get("acct"), "keep_t": kt}  # まとめた後に利用者が続きを打てば，送らない（監査 7-低3）
+        out.append(x)
+    return out
+
+
+def _also_of(st, sid):
+    """会話 sid の引き継ぎにまとめた会話の [記録のパス, まとめた時刻] のうち，まだ済んでいないもの（別の票で交代した・まとめた後に自分で応答した会話は除く：済んだ作業を掘り起こさない．再監査 4-中2）"""
+    out = {}
+    try: L = [(str(p), float(t)) for p, t in (st.get("also") or {}).get(sid, [])]
+    except (AttributeError, TypeError, ValueError): return []  # 壊れた形は捨てる：周回を止めない（再監査 5-低3）
+    for p, t in L:
+        k = os.path.basename(p)[:-6].lower()
+        if k != sid and os.path.exists(p) and not _user_hid(p) and not _accepted_from(k) and _last_reply_t(p) <= t: out.setdefault(p, t)
+    return [[p, t] for p, t in out.items()]
+
+
+def _queue_targets(st, cur, sw):
+    """前のアカウントの会話を列に積み，積んだ会話 ID を返す．同じフォルダに，まだ送っていない古い会話が列に残っていれば（保留・画面が使えない・前の切り替えの分），
+    最新の会話の項へ記録のパスをまとめ（st["also"]），1 つの後継に両方を続けさせる．別々に送ると二重になり，片方だけを送るともう片方の作業が消える（票 43 の再監査 2-重大1，3-重大1・中2・中3）．
+    まとめ先が無い（監視の周回より先に，新しいアカウントで会話が始まった）時は，古い会話を列に残し，送る直前の _peer_verdict に任せる（再監査 4-重大1）"""
+    Q = _promote(st, st.get("queue", [])); done = []; t = time.time()
+    st["also"] = al = {k: v for k, v in st["also"].items() if isinstance(v, list)}
+    key = lambda c: os.path.normcase(os.path.abspath(c)) if c else ""
+    for tg in account_targets(st, cur, sw):
+        if any(x["sid"] == tg["sid"] and x.get("acct") == cur for x in Q): continue
+        mine = [x for x in Q if key(x.get("cwd")) == key(tg["cwd"])]; Q = [x for x in Q if all(x is not m for m in mine)]
+        for x in mine:
+            if x["sid"] == tg["sid"]: continue
+            if _peer_verdict(x, st, cur)[0] != "taken":  # 12 時間の期限は account_targets が積む時だけに当てる：待つ間に過ぎた会話を黙って捨てない（監査 6-中2・中3，監査 7-中2）
+                L = _also_of(st, x["sid"]) + ([[x["jsonl"], t]] if os.path.exists(x.get("jsonl") or "") else [])
+                if L: al.setdefault(tg["sid"], []).extend(L)
+            al.pop(x["sid"], None)
+        Q.append(dict(tg, n=0, acct=cur, sw_t=sw or t)); done.append(tg["sid"])
+    q = []
+    for x in Q:
+        if x.get("acct") != cur:
+            sib = next(_newer_siblings(x, _last_reply_t(x["jsonl"]) or None), None) if os.path.exists(x.get("jsonl") or "") else None
+            if not sib or _peer_verdict(x, st, cur)[0] == "taken": continue  # 後に始まった会話が無いのに対象でない＝元のアカウントへ戻った・記録が無い会話（従来どおり外す）
+            x.update(acct=cur, keep_t=t)
+        q.append(x)
+    for k in list(al)[:-50]: del al[k]
+    st["queue"] = q; return done
+
+
 def _account_tick(st, log):
     if True:
         cur = acct_now(); tnow = time.time()
@@ -5873,24 +6350,21 @@ def _account_tick(st, log):
             st["scan_t"] = tnow
             if prev and prev != cur:
                 st.setdefault("switches", []).append([now(), prev, cur]); st["switches"] = st["switches"][-100:]
-                q = st.setdefault("queue", [])
-                for tg in account_targets(st, cur, cut):
-                    if all(x["sid"] != tg["sid"] for x in q): q.append(dict(tg, n=0, acct=cur))
-                st["acct"] = cur; st["switch_t"] = cut; jsave(ACCT_F, st)  # 対象を積んでから保存（中断しても次の回に続ける．監査 V11-H2）
+                _queue_targets(st, cur, cut)
+                st.pop("own", None); st["acct"] = cur; st["switch_t"] = cut; jsave(ACCT_F, st)  # own は前のアカウントで続いていた会話：戻った時に除き続けない（監査 9-低）． 対象を積んでから保存（中断しても次の回に続ける．監査 V11-H2）
             elif prev == cur and tnow - st.get("requeue_t", 0) >= float(os.environ.get("AROS_ACCT_REQUEUE_S", "1800")):
                 # 5 回の失敗で外した会話は，旧版の不具合が直っても二度と引き継がれなかった（12/15：灯火・EMS の 2 会話が code の時間切れで捨てられたまま）．
                 # 前のアカウントのまま各フォルダで最新の会話を定期的に積み直す（新しい会話ができた・受領済みのものは account_targets が除く）
-                st["requeue_t"] = tnow; q = st.setdefault("queue", [])
+                st["requeue_t"] = tnow
                 sw = st.get("switch_t")
                 if sw is None and st.get("switches"):
                     try: sw = datetime.datetime.fromisoformat(st["switches"][-1][0]).timestamp()
                     except Exception: sw = None
                 if sw is not None:
-                    for tg in account_targets(st, cur, sw):
-                        if all(x["sid"] != tg["sid"] for x in q): q.append(dict(tg, n=0, acct=cur)); log.append(f"{tg['sid'][:8]}：引き継ぎを積み直す")
+                    for sid_ in _queue_targets(st, cur, sw): log.append(f"{sid_[:8]}：引き継ぎを積み直す")
                 jsave(ACCT_F, st)
             st["acct"] = cur
-            q = [x for x in st.get("queue", []) if x.get("acct") == cur and not _accepted_from(x["sid"]) and x.get("n", 0) < 5]  # 戻った・受領済み・5 回失敗は外す
+            q = _promote(st, [x for x in st.get("queue", []) if x.get("acct") == cur and x.get("n", 0) < 5], log)  # 戻った・受領済み・5 回失敗は外す
             busy = q and gui_busy()
             if q and (busy or not screen_usable()):  # 画面が使えない（RDP の切断・ロック）間と，画面の錠を他の会話が持つ間は積んだまま待つ．失敗の回数に数えない（12/15 ユーザー指示．錠の使用中で 3 会話が 5 回の失敗として外れた）
                 if st.get("screen_wait") is None: st["screen_wait"] = now(); log.append(f"画面{'は ' + str(busy) + ' が使用中' if busy else 'が使えない'}ので引き継ぎを積んで待つ"); jsave(ACCT_F, st)
@@ -5899,23 +6373,30 @@ def _account_tick(st, log):
             lim_ = None  # 制限で止まった会話の一覧は周回で 1 回だけ取る（監査 V19-M3：見送りのたびに 15 秒ごとに全記録を走査した）
             for x in run:
                 if _hung_hold(st, x.get("cwd")): continue  # 固まった窓へ送らない．失敗の回数に数えない
-                if _accepted_from(x["sid"]): continue  # 先の引き継ぎを待つ数分の間に交代が済んだ（12/18 AROS：周回の始めの一覧のまま送り，余分な会話ができた）
+                if _off(x): continue  # 先の引き継ぎを待つ数分の間に交代が済んだ（12/18 AROS：周回の始めの一覧のまま送り，余分な会話ができた）
                 if any(str(j_.get("from")).lower() == x["sid"] and _rot_inflight(j_, resend_s=1800)
                        for j_ in (_jload_safe(r_) for r_ in glob.glob(os.path.join(ROT_D, "*.json")))): continue  # 票の受領を門の期限まで待つ（二重の交代先を作らない）
                 if time.time() < x.get("pf_next", 0) or time.time() - x.get("tried", 0) < float(os.environ.get("AROS_ACCT_RETRY_S", "60")): continue  # 錠の取り合いで票を量産しない（監査 V15-A1）
                 if lim_ is None: lim_ = limit_targets()
                 if _limited_successor(x, lim_): x["tried"] = time.time(); continue  # 見送りも試行の時刻に数え，60 秒は見直さない（監査 V19-M3）．引き継ぎ先の新しい会話が利用制限で止まっている：解除後に _limit_tick がその会話を再開する（12/16：票の期限切れの再試行で各テーマに新しい会話が 2 つずつできた）
+                if time.time() - x.get("hold_t", 0) < float(os.environ.get("AROS_ACCT_RETRY_S", "60")): continue
+                pv, pk = _peer_verdict(x, st, cur)  # 列に積んだ後に利用者が同じフォルダで始めた会話を，送る直前に見る（12/28 23:34：f492464a が作業中なのに 004c6110 の後継 bc7d3a1d を作り，二重になった．票 43）
+                if pv == "hold":
+                    if not x.get("hold_t"): log.append(f"引き継ぎを待つ：{x['sid'][:8]} と同じフォルダで会話 {pk[:8]} が動いている（作業を続けるなら引き継がない．短く終われば引き継ぐ）")
+                    x["hold_t"] = time.time(); st["queue"] = q; jsave(ACCT_F, st); continue
+                if pv == "taken": x["n"] = 99; (st.get("also") or {}).pop(x["sid"], None); st["queue"] = q; jsave(ACCT_F, st); log.append(f"引き継がない：{x['sid'][:8]} と同じフォルダの会話 {pk[:8]} が作業を続けている"); continue
                 x["tried"] = time.time(); x.setdefault("t0", x["tried"])  # 最初の試みの時刻（引き継ぎ先の判別に使う）
                 x["n"] = x.get("n", 0) + 1; st["queue"] = q; jsave(ACCT_F, st)
-                try: m = account_handover(x)
+                try: m = account_handover(dict(x, also=[a_[0] for a_ in _also_of(st, x["sid"])]))
                 except Exception as e: m = f"{x['sid'][:8]}：失敗（{type(e).__name__}: {e}）"
                 _pf_flush(st, log); log.append(m); st.setdefault("handovers", []).append([now(), m]); st["handovers"] = st["handovers"][-200:]
                 if _pf_held(m, x): x["n"] = x.get("n", 1) - 1
-                elif "未成立" not in m and "失敗" not in m and "受領なし" not in m: x["n"] = 99  # 成立
+                elif "二枚目を送らない" in m or "別の票で交代済み" in m: x["n"] = x.get("n", 1) - 1; x["pf_next"] = time.time() + 600  # この会話は送れていない：別の票の後継が決まってから，送る直前の判定で決め直す（監査 6-低4）
+                elif "未成立" not in m and "失敗" not in m and "受領なし" not in m: x["n"] = 99; (st.get("also") or {}).pop(x["sid"], None)  # 成立
                 elif "：未成立（画面は " in m and "が使用中" in m: x["n"] = x.get("n", 1) - 1  # 錠の取り合いに負けただけは失敗に数えない
                 elif "時間切れ（PC の負荷）" in m and x.get("slow", 0) < 10: x["n"] = x.get("n", 1) - 1; x["slow"] = x.get("slow", 0) + 1  # 負荷の時間切れは失敗に数えない（上限 10 回は別に数える．30 回では監視が数時間止まる．監査 V18-3）
                 jsave(ACCT_F, st)
-            st["queue"] = [x for x in q if x.get("n", 0) < 5 and not _accepted_from(x["sid"])]; jsave(ACCT_F, st)
+            st["queue"] = _promote(st, [x for x in q if x.get("n", 0) < 5], log); jsave(ACCT_F, st)
 
 
 LIMIT_RE = re.compile(rb'"apiError":"(?:usage_limit_reached|rate_limit[a-z_]*)"')
@@ -5950,8 +6431,8 @@ def _rot_superseded():
     """受領の前に利用制限で止まった交代先がある交代元の集合．交代票の受領待ちが期限切れでも，続きは交代先へ送る
     （12/18 AROS：交代元へ送ろうとして届かず，三つ目の会話を開いた）．交代先は，票の後に始まり冒頭に票の番号を持つ同じ置き場所の会話"""
     out = set(); old = time.time() - 8 * 86400
-    for q in glob.glob(os.path.join(ROT_D, "*.json")):
-        o = _jload_safe(q); tag, frm = str(o.get("tag") or ""), str(o.get("from") or "").lower()
+    for q, o in _rot_all():
+        tag, frm = str(o.get("tag") or ""), str(o.get("from") or "").lower()
         if o.get("status") not in ("pending", "expired") or not tag or not frm or o.get("t", 0) < old: continue
         for src in glob.glob(os.path.join(transcripts_root(), "*", frm + ".jsonl")):
             for p in glob.glob(os.path.join(os.path.dirname(src), "*.jsonl")):
@@ -6023,10 +6504,43 @@ def _last_reply_t(p):
         if '"assistant"' not in ln: continue
         try:
             o = json.loads(ln)
-            if o.get("type") == "assistant" and not o.get("isApiErrorMessage") and not o.get("isSidechain"):
+            if o.get("type") == "assistant" and not o.get("isApiErrorMessage") and not o.get("isSidechain") and (o.get("message") or {}).get("model") != "<synthetic>":  # 仕組みが作った応答は数えない（票 43 の再監査-低5）
                 return datetime.datetime.fromisoformat(str(o["timestamp"]).replace("Z", "+00:00")).timestamp()
         except (ValueError, KeyError, AttributeError, TypeError): continue
     return 0.0
+
+
+def _tail_objs(p, n):
+    """記録の末尾 n バイトの行を，新しい順に辞書で返す（壊れた行・下請けの会話の行は除く）"""
+    try:
+        with open(p, "rb") as f: f.seek(0, 2); f.seek(max(0, f.tell() - n)); L = f.read().decode("utf-8", "replace").splitlines()
+    except OSError as e: _rd_err(e); return
+    for ln in reversed(L):
+        try: o = json.loads(ln)
+        except ValueError: continue
+        if isinstance(o, dict) and not o.get("isSidechain"): yield o
+
+
+def _synth(o): return isinstance(o.get("message"), dict) and o["message"].get("model") == "<synthetic>"
+
+
+def _ends_in_error(p):
+    """記録の最後の応答が，利用制限などの失敗か＝いまのアカウントでは続いていない．仕組みが作った応答は，失敗の印が無ければ飛ばす（_last_reply_t と揃える．監査 9-中2）"""
+    for o in _tail_objs(p, 400_000):
+        if o.get("type") == "assistant" and (o.get("isApiErrorMessage") or not _synth(o)): return bool(o.get("isApiErrorMessage"))
+    return False
+
+
+def _resumed_by_user(p, after):
+    """時刻 after の後に人が発言し，その後に通常の応答が在るか．切り替えの前の要求の遅れた応答だけでは，続いていると数えない（監査 9-重大1）"""
+    ans = False
+    for o in _tail_objs(p, 4_000_000):
+        try: t = datetime.datetime.fromisoformat(str(o.get("timestamp")).replace("Z", "+00:00")).timestamp()
+        except ValueError: continue
+        if t <= after: return False
+        if o.get("type") == "assistant": ans = ans or not (o.get("isApiErrorMessage") or _synth(o))
+        elif ans and _human_text(o) and not (o.get("type") == "user" and _machine_user(o)): return True
+    return False
 
 
 def _first_t(p):
@@ -6042,24 +6556,93 @@ def _first_t(p):
 
 
 def _newer_sibling(o):
-    """同じ作業フォルダで，この会話が止まった後に始まって応答した別の会話の ID（無ければ None）．
+    """_newer_siblings の最初の 1 つ（無ければ None）"""
+    return next(_newer_siblings(o), None)
+
+
+def _newer_siblings(o, t0=None):
+    """同じ作業フォルダで，この会話が止まった後に始まって応答した別の会話の ID を順に返す（t0：止まった時刻．省けば最後の発言の時刻）．
     停止の前からある会話は，止めた会話の続きではないので数えない（監査 5e6146d-03f83c8 指摘 1）．
     12/19 AROS：停止の間にユーザーが新しい会話を開いて作業中なのに，止めた会話を更に別の会話へ引き継ぎ，二重になった"""
     sid = str(o.get("sid") or "").lower()
-    try: t0 = _act_t(o["jsonl"]); me = os.path.normcase(os.path.abspath(o["cwd"]))
-    except (OSError, KeyError, TypeError): return None
+    try: t0 = _act_t(o["jsonl"]) if t0 is None else t0; me = os.path.normcase(os.path.abspath(o["cwd"]))
+    except (OSError, KeyError, TypeError): return
     gone = None
     for p in glob.glob(os.path.join(glob.escape(os.path.dirname(o["jsonl"])), "*.jsonl")):
         k = os.path.basename(p)[:-6].lower()
         try:
             if k == sid or not UUID_RE.match(k) or os.path.getmtime(p) <= t0: continue
         except OSError: continue
-        if _hidden(p, k) or _last_reply_t(p) <= t0 or _first_t(p) <= t0: continue
+        if _hidden(p, k) or _user_hid(p) or _last_reply_t(p) <= t0 or _first_t(p) <= t0: continue
         cwd = _jsonl_cwd(p)
         if not cwd or os.path.normcase(os.path.abspath(cwd)) != me: continue
         gone = _rot_retired() if gone is None else gone
-        if k not in gone: return k
-    return None
+        if k not in gone: yield k
+
+
+def _own_siblings(x, own):
+    """own（会話 ID の集合）のうち，x と同じ作業フォルダの，隠れておらず失敗の応答で止まっていない会話の ID を順に返す"""
+    try: d = os.path.dirname(x["jsonl"]); me = os.path.normcase(os.path.abspath(x["cwd"]))
+    except (KeyError, TypeError): return
+    for k in sorted(own - {str(x.get("sid") or "").lower()}):
+        p = os.path.join(d, k + ".jsonl")
+        try:
+            if not os.path.exists(p) or _hidden(p, k) or _user_hid(p) or _ends_in_error(p): continue
+            cwd = _jsonl_cwd(p)
+        except OSError: continue
+        if cwd and os.path.normcase(os.path.abspath(cwd)) == me: yield k
+
+
+def _reply_span(p, since=0.0):
+    """記録の通常の応答の (数, 始まりから最後の応答までの秒)．since を与えれば，その時刻より後の応答だけを数え，その最初の応答から測る．1 つの応答は複数の行に分かれるので message.id で数える（再監査-中2）．失敗の応答・下請けの会話・仕組みが作った応答（model が <synthetic>）は数えない"""
+    ids = set(); t = first = 0.0
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            for i, ln in enumerate(f):
+                if '"assistant"' not in ln: continue
+                try:
+                    o = json.loads(ln)
+                    if o.get("type") != "assistant" or o.get("isApiErrorMessage") or o.get("isSidechain") or (o.get("message") or {}).get("model") == "<synthetic>": continue
+                    u = datetime.datetime.fromisoformat(str(o["timestamp"]).replace("Z", "+00:00")).timestamp()
+                    if u <= since: continue
+                    first = min(first or u, u); t = max(t, u); ids.add((o.get("message") or {}).get("id") or i)
+                except (ValueError, KeyError, AttributeError, TypeError): continue
+    except OSError as e: _rd_err(e)
+    t0 = first if since else _first_t(p)
+    return len(ids), (t - t0 if t and t0 else 0.0)
+
+
+def _tool_open(p):
+    """最後の発言が道具の呼び出しで，その結果がまだ無いか"""
+    try: L = _tail(p, 512 * 1024).split(b"\n")
+    except OSError as e: _rd_err(e); return False
+    for ln in reversed(L):
+        if b'"user"' not in ln and b'"assistant"' not in ln: continue
+        try:
+            o = json.loads(ln)
+            if o.get("type") not in ("user", "assistant") or o.get("isSidechain"): continue
+            c = (o.get("message") or {}).get("content"); return o["type"] == "assistant" and isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_use" for b in c)
+        except (ValueError, AttributeError): continue
+    return False
+
+
+def _peer_verdict(x, st=None, cur=None):
+    """引き継ぎを待つ会話 x の後に同じフォルダで始まった会話を見て (判定, 会話 ID) を返す．
+    taken：10 分以上・10 回以上応答した会話がある＝作業を引き受けた．hold：まだ短いが 15 分以内に動いた＝決めずに待つ．send：無い，または短く終わった（1 問 1 答で x の作業を捨てない．票 43 の監査-重大1）．
+    x の止まった時刻は最後の通常の応答で決める：背景の処理の完了通知や失敗の応答は止まった後にも書き足され，新しい会話を見落とした（同 中2）．
+    st・cur を与えれば，今のアカウント cur で利用者が続けている会話（st["own"]）も，x より前に始まっていても見る：切り替えの後の応答だけを数える（票 46．監査 8-低2）"""
+    hold = None; own = (st or {}).get("own"); own = {k for k, v in own.items() if v == cur} if cur and isinstance(own, dict) else set()
+    try: t0 = _last_reply_t(x["jsonl"]) or None
+    except (KeyError, TypeError): return "send", None
+    sw = (st or {}).get("switch_t"); sw = sw if isinstance(sw, (int, float)) else 0.0
+    for k in dict.fromkeys([*_newer_siblings(x, t0), *_own_siblings(x, own)]):
+        p = os.path.join(os.path.dirname(x["jsonl"]), k + ".jsonl"); n, sec = _reply_span(p, sw if k in own else 0.0)
+        if k in own and not sw: n = 0  # 切り替えの時刻が分からなければ，前の応答と区別できないので，引き受けたとは数えない（監査 11-低4）
+        if n >= 10 and sec >= 600: return "taken", k
+        try:
+            if time.time() - _act_t(p) < (7200 if _tool_open(p) else 900): hold = k  # 道具の結果を待っている間は静かでも動いている（長い試験など．再監査-中3）．落ちて結果が来ないものは 2 時間で諦める
+        except OSError: continue
+    return ("hold", hold) if hold else ("send", None)
 
 
 def limit_resume(x):
@@ -6148,7 +6731,7 @@ def _conv_index(tnow):
         k = nf(c)
         if k not in RC: RC[k] = nf(root_of(c) or c)
         return RC[k]
-    convs = {}  # 所属テーマ → [(更新時刻, sid, 記録, cwd)]．アーカイブ済み・交代で退いた会話も「最後に動いた時刻」には数える
+    _cwds_sync(); convs = {}  # 所属テーマ → [(更新時刻, sid, 記録, cwd)]．アーカイブ済み・交代で退いた会話も「最後に動いた時刻」には数える
     for p in glob.glob(os.path.join(transcripts_root(), "*", "*.jsonl")):
         sid = os.path.basename(p)[:-6].lower()
         if not UUID_RE.match(sid): continue
@@ -6158,7 +6741,7 @@ def _conv_index(tnow):
         n = _RD[0]; cwd = _jsonl_cwd(p)
         if cwd: convs.setdefault(rt_(cwd), []).append((mt, sid, p, cwd))
         elif _RD[0] != n: convs.setdefault(None, []).append((p, _RD[1]))  # 読めなかった記録
-    return nf, rt_, convs
+    _cwds_sync(); return nf, rt_, convs
 
 
 def _theme_entries(r, nf, rt_, convs, gone=None):
@@ -6635,7 +7218,7 @@ def promote(root, skill_dir):
         shutil.copytree(new, wcopy)  # 試験は別の写しで走らせ，生成物を還元物に混ぜない（監査 3）
         for t in tests:
             try:
-                r = subprocess.run([sys.executable, "-X", "utf8", os.path.join(wcopy, "tests", os.path.basename(t))], cwd=wcopy,
+                r = subprocess.run([_py(), "-X", "utf8", os.path.join(wcopy, "tests", os.path.basename(t))], cwd=wcopy,
                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
             except subprocess.TimeoutExpired: raise Refuse(f"試験 {os.path.basename(t)} が 600 s で終わらない")
             if r.returncode != 0: raise Refuse(f"試験 {os.path.basename(t)} が不合格：{(r.stdout + r.stderr)[-300:]}")
@@ -6799,7 +7382,7 @@ def install_gates(src_dir, expect=None):
 def hook_entries(home):
     """登録する hook：(event, 目印, 項目)．文脈と交代の門は全ての道具の前後（自律の作業中も効く．査読 C01・C02・X01）．
     門は GATE_D の写し（release-check の合格でだけ更新）を指す．作業ツリーの編集は全会話に即時には効かない（監査 A06）"""
-    py = sys.executable.replace("\\", "/"); mg = os.path.join(GATE_D, "mem_guard.py").replace("\\", "/")
+    py = _py().replace("\\", "/"); mg = os.path.join(GATE_D, "mem_guard.py").replace("\\", "/")
     cg = os.path.join(GATE_D, "ctx_guard.py").replace("\\", "/")
     # 写しが消えても全会話の道具を止めない（python は無いファイルで exit 2＝拒否になる．監査 V06-05）：ファイル名を保ったまま有無を確かめて実行する
     gate = {"type": "command", "command": f'"{py}" -I -S -c "import os,runpy,sys;p=sys.argv[1];os.path.isfile(p) and runpy.run_path(p,run_name=chr(95)*2+chr(109)+chr(97)+chr(105)+chr(110)+chr(95)*2)" "{cg}"', "timeout": 15}
@@ -6807,6 +7390,22 @@ def hook_entries(home):
             ("Stop", "ctx_guard.py", {"hooks": [gate]}),  # 最後の応答文が日本語でなければ差し戻す（12/16 ユーザー「全て日本語で．ログも」）
             ("PreToolUse", "mem_guard.py", {"matcher": "^(Agent|Task)$", "hooks": [{"type": "command", "command": f'"{py}" -I -S "{mg}" agent', "timeout": 30}]}),
             ("SessionStart", "mem_guard.py", {"hooks": [{"type": "command", "command": f'"{py}" -I -S "{mg}" start', "timeout": 30}]})]
+
+
+def _gate_py_dead(cmd):
+    """フックの命令が指す Python（Store 版でない完全なパス）が無ければ，そのパス．起動できないフックは道具を止めず，門が黙って効かなくなる．
+    起動しては確かめない：仮想メモリの不足の時に，正常な Python を壊れていると誤り，Store 版へ戻してしまう（再監査-中1）"""
+    m = re.match(r'"([^"]*[\\/]pythonw?\.exe)"', cmd, re.I); q = m.group(1) if m else ""
+    if not q or not os.path.isabs(q) or "windowsapps" in q.lower(): return ""
+    return "" if os.path.lexists(q) else q
+
+
+def gate_py_probs():
+    """登録済みの AROS の門のうち，Python が無いもの（check の要対処．票 38 の再監査-中2）"""
+    try: hk = jload(os.path.join(os.path.expanduser("~"), ".claude", "settings.json")).get("hooks", {}); cs = {h["command"] for L in hk.values() for e in L for h in e.get("hooks", []) if isinstance(h.get("command"), str)}
+    except (OSError, ValueError, AttributeError, TypeError): return []
+    g = [c for c in cs if any(os.path.join(GATE_D, n).replace("\\", "/").lower() in c.replace("\\", "/").lower() for n in GATES)]
+    return [f"文脈とメモリの門のフックが指す Python が無い（{q}）：門が効いていない．本体で `aros.py setup --apply-hooks` を実行して書き直す" for q in sorted({_gate_py_dead(c) for c in g} - {""})]
 
 
 def apply_hooks(home):  # メモリの見張りを利用者の settings.json に足す．先に複製を取り，既にあれば足さない
@@ -6822,10 +7421,15 @@ def apply_hooks(home):  # メモリの見張りを利用者の settings.json に
         L = d.setdefault("hooks", {}).setdefault(ev_, [])
         want = ent["hooks"][0]["command"]; tail = os.path.join(GATE_D, mark).replace("\\", "/")
         nm = lambda m: "" if m in (None, "", "*") else m  # "*" と空は同じ（監査 V05b-6）
-        mine = [h for e in L for h in e.get("hooks", []) if re.search(r"[/\\\\]" + re.escape(mark) + r'"?(\s|$)', h.get("command", "")) and nm(e.get("matcher")) == nm(ent.get("matcher"))]
+        mine = [h for e in L for h in e.get("hooks", []) if re.search(r"[/\\\\]" + re.escape(mark) + r'"?(\s|$)', h.get("command") or "") and nm(e.get("matcher")) == nm(ent.get("matcher"))]
         if mine:  # 既にある：作業ツリー・~/.claude/hooks の門を指していれば写しへ移す（引数と python は保つ）
             for h in mine:
-                c0 = h["command"]
+                c0 = h["command"]; m_ = re.match(r'"([^"]*WindowsApps[^"]*)"', c0, re.I); q_ = _py(m_.group(1)).replace("\\", "/") if m_ else ""
+                if m_ and q_ != m_.group(1).replace("\\", "/"): c0 = h["command"] = f'"{q_}"' + c0[m_.end():]; added.append(f"{ev_}:{mark} の Python を Store 版でないものへ移した")
+                q0 = _gate_py_dead(c0)
+                if q0 and sys.executable:  # 移した先の Python が消えた（票 38 の監査-中2）
+                    q_ = _py(os.path.join(os.path.dirname(sys.executable), re.split(r"[\\/]", q0)[-1])).replace("\\", "/")
+                    if q_.lower() != q0.replace("\\", "/").lower(): c0 = h["command"] = f'"{q_}"' + c0[len(q0) + 2:]; added.append(f"{ev_}:{mark} の Python が無いので書き直した")
                 if tail not in c0.replace("\\", "/"):
                     c1 = re.sub(r'"[^"]*' + re.escape(mark) + '"', lambda _: f'"{tail}"', c0)
                     h["command"] = c1 if tail in c1 else want; added.append(f"{ev_}:{mark} を写しへ移した")
@@ -6833,7 +7437,7 @@ def apply_hooks(home):  # メモリの見張りを利用者の settings.json に
         L.append(ent); added.append(f"{ev_}:{mark}")
     up = d.get("hooks", {}).get("UserPromptSubmit", [])  # 0.4 の発言ごとの見張りは門に置き換えた（二重に測らない）
     for e in up:
-        n0 = len(e.get("hooks", [])); e["hooks"] = [h for h in e.get("hooks", []) if "ctx_guard.py" not in h.get("command", "")]
+        n0 = len(e.get("hooks", [])); e["hooks"] = [h for h in e.get("hooks", []) if "ctx_guard.py" not in (h.get("command") or "")]
         if len(e["hooks"]) != n0: added.append("UserPromptSubmit:ctx_guard を除いた")
     if "UserPromptSubmit" in d.get("hooks", {}): d["hooks"]["UserPromptSubmit"] = [e for e in up if e.get("hooks")]
     if added:
@@ -6936,7 +7540,7 @@ def _release_check():
         return r
     def run1(t):
         try:
-            p = subprocess.run([sys.executable, "-X", "utf8", t], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5400, cwd=HERE, env=dict(_child_env(), AROS_NO_ARCHIVE="1", AROS_RELEASE_CHECK="1", AROS_PANE_MIN_GB="0"))  # 会話の ID を渡さない（監査 merge20261223-5）
+            p = subprocess.run([_py(), "-X", "utf8", t], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5400, cwd=HERE, env=dict(_child_env(), AROS_NO_ARCHIVE="1", AROS_RELEASE_CHECK="1", AROS_PANE_MIN_GB="0"))  # 会話の ID を渡さない（監査 merge20261223-5）
             return p.returncode, "\n".join(l for l in (p.stdout + "\n" + p.stderr).splitlines() if l.strip() and not l.startswith("合格"))[-2000:]  # 時々落ちる試験の原因を後から特定できるよう，合格の行を除いた出力の末尾を残す（12/15 test_ops が 1 回だけ不合格で再現せず）
         except subprocess.TimeoutExpired: return "時間切れ", ""
     ts = sorted(sorted(glob.glob(os.path.join(HERE, "evals", "test_*.py"))), key=lambda t: os.path.basename(t) not in ("test_package.py", "test_package_approval.py", "test_package_life.py", "test_ops.py", "test_drift.py"))
@@ -7021,7 +7625,7 @@ def session_start(stdin_text):
     if not root: return ""
     pinned = os.path.join(root, ".aros", "aros.py"); warn = ""
     if os.path.isfile(pinned) and os.path.abspath(pinned) != os.path.abspath(__file__):
-        r = subprocess.run([sys.executable, "-X", "utf8", pinned, "session-start"], input=json.dumps(j), capture_output=True, text=True, encoding="utf-8", errors="replace")
+        r = subprocess.run([_py(), "-X", "utf8", pinned, "session-start"], input=json.dumps(j), capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode == 0 and r.stdout.strip(): return r.stdout
         warn = f"[AROS 警告] テーマに固定した版 .aros/aros.py が失敗した（終了コード {r.returncode}：{(r.stderr or '')[-200:]}）．本体の版で表示する．`aros.py upgrade` を検討．\n"
     c = db(root); write_now(c, root)
@@ -7095,6 +7699,8 @@ def main(a):
         print(pace_off(a[1] if len(a) > 1 else "", a[2] if len(a) > 2 else "", caller_session())); return 0
     if a[0] == "issue": print(issue_add(a[1] if len(a) > 1 else "", caller_session(), os.getcwd())); return 0
     if a[0] == "issue-done": print(issue_done(a[1] if len(a) > 1 else "", a[2] if len(a) > 2 else "")); return 0
+    if a[0] == "orphan-shells":
+        L = orphan_shells(); print("\n".join(["PID\t開始\tCPU 秒\tMB"] + [f"{p}\t{datetime.datetime.fromtimestamp(c):%m/%d %H:%M}\t{u:.0f}\t{m:.0f}" for p, c, _, u, m in L] + [_shell_msg(L)]) if L else "対象なし"); return 0  # 一覧だけ（終わらせない）
     if a[0] == "retire-procs": print("\n".join(retire_procs(kill="--kill" in a)) or "対象なし"); return 0  # 既定は一覧だけ
     if a[0] == "tidy-threads": print("\n".join(tidy_threads(dry="--dry" in a)) or "整理済み"); return 0
     if a[0] == "name":  # このテーマの会話の名前（一覧の題）
@@ -7105,6 +7711,7 @@ def main(a):
     if a[0] == "account-handover":  # 手動：切り替えの後に引き継ぐべき会話を表示し，--apply で引き継ぐ
         st = jload(ACCT_F) if os.path.exists(ACCT_F) else {}; cur = acct_now()
         ts = account_targets(st, cur, float(a[a.index("--before") + 1]) if "--before" in a else time.time())
+        for k_ in [k_ for k_, v_ in (st["own"] if isinstance(st.get("own"), dict) else {}).items() if v_ == cur]: print(f"{k_[:8]}：今のアカウントで利用者が続けているので除く（失敗の応答で止まれば対象に戻る）", file=sys.stderr)
         if "--apply" not in a: print("\n".join(f"{x['sid'][:8]} {x['cwd']}" for x in ts) or "なし"); return 0
         print("\n".join(account_handover(x) for x in ts) or "なし"); return 0
     if a[0] == "archive-wait":
@@ -7115,11 +7722,14 @@ def main(a):
     if a[0] == "takeover":
         if len(a) < 2: raise Refuse("takeover <交代票>")
         print(takeover(a[1])); return 0
+    if a[0] == "reclaim":
+        if len(a) < 2: raise Refuse("reclaim <交代票>")
+        print(reclaim(a[1])); return 0
     if a[0] == "release-check":
         ok, res = release_check(); print(("合格：" if ok else "不合格：") + json.dumps(res, ensure_ascii=False))
         if ok and os.environ.get("AROS_NO_PUSH") != "1":  # 票 20：合格した版だけを GitHub の非公開の倉庫へ逐次 push（個人情報の走査つき．失敗しても合格は保つ）
             try:
-                p = subprocess.run([sys.executable, "-X", "utf8", os.path.join(HERE, "env", "publish.py"), "--push"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, cwd=HERE)
+                p = subprocess.run([_py(), "-X", "utf8", os.path.join(HERE, "env", "publish.py"), "--push"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, cwd=HERE)
                 print("GitHub への push：" + ((p.stdout + p.stderr).strip().splitlines() or ["出力なし"])[-1])
             except Exception as e: print(f"GitHub への push に失敗：{type(e).__name__}: {e}")
         return 0 if ok else 1
@@ -7145,7 +7755,7 @@ def main(a):
     bv = body_version(); pv = jload(pj_path(root)).get("aros_version")
     if not IS_BODY and _stale_copy(root) and not os.environ.get("AROS_UPGRADED") and not os.environ.get("AROS_NO_AUTOUPGRADE") and jload(pj_path(root)).get("autoupgrade", True) and release_ok():
         if upgrade_from_body(root, auto=True): print(f"AROS を {pv} → {bv} に自動で更新した", file=sys.stderr)  # テーマの写しが古ければ本体の新しい版に自分で入れ替えて，同じ命令をやり直す（最新版の常時配布）
-        r = subprocess.run([sys.executable, "-X", "utf8", os.path.join(root, ".aros", "aros.py")] + sys.argv[1:], env=dict(os.environ, AROS_UPGRADED="1"))
+        r = subprocess.run([_py(), "-X", "utf8", os.path.join(root, ".aros", "aros.py")] + sys.argv[1:], env=dict(os.environ, AROS_UPGRADED="1"))
         return r.returncode
     c = db(root); cmd = a[0]; rc = 0
     need = {"directive": 2, "migrate": 2, "promote": 2, "add": 5, "start": 2, "done": 2, "fail": 3, "infeasible": 3, "defer": 4, "unstall": 3, "supersede": 4, "handoff": 4, "lesson": 6, "approve": 3, "request-approval": 2, "criteria-reset": 3, "exp": 7, "exp-flag": 4, "brief": 2, "replan": 2}

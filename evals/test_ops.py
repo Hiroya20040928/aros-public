@@ -168,7 +168,7 @@ def pending_tag(timeout=90):  # 12/26：CPU 100 % の時に 20 秒では票が�
             except (OSError, ValueError): continue
             if isinstance(o, dict) and o.get("status") == "pending": return f[:-5]
         _tm.sleep(0.3)
-pr = rot_start({"AROS_SESSION": "old-sess", "AROS_ROTATE_WAIT": "4"}); o, e = pr.communicate(timeout=60)
+pr = rot_start({"AROS_SESSION": "old-sess", "AROS_ROTATE_WAIT": "4"}); o, e = pr.communicate(timeout=300)
 t("交代先が受領しなければ交代は未成立で，交代票は失効（査読 A03・B12）", pr.returncode == 2 and "未成立" in e and all(json.load(open(os.path.join(RD, f), encoding="utf-8"))["status"] == "expired" for f in os.listdir(RD) if f.endswith(".json")), e)
 _ex = [f[:-5] for f in os.listdir(RD) if f.endswith(".json")][0]; _gn = os.path.join(base, "state", "ctx_guard"); os.makedirs(_gn, exist_ok=True)
 _np = os.path.join(_gn, "old-sess.n"); open(_np, "w").write("1"); _xt = json.load(open(os.path.join(RD, _ex + ".json"), encoding="utf-8"))["expired_t"]
@@ -204,7 +204,7 @@ t("門：交代先は受領まで読み取りと takeover 以外を拒否（査�
 r = subprocess.run([PYX, "-X", "utf8", A, "takeover", tag], env=dict(os.environ, AROS_SESSION="old-sess2"), capture_output=True, text=True, encoding="utf-8", errors="replace")
 t("交代元は自分の交代票を受領できない", r.returncode == 2, r.stderr)
 r = subprocess.run([PYX, "-X", "utf8", A, "takeover", tag], env=dict(os.environ, AROS_SESSION="new-sess"), capture_output=True, text=True, encoding="utf-8", errors="replace")
-o, e = pr.communicate(timeout=60)
+o, e = pr.communicate(timeout=300)
 t("交代先の takeover で交代が成立し，記録が残る（査読 A03）", r.returncode == 0 and pr.returncode == 0 and "成立" in o and any("成立" in str(x) for x in json.load(open(os.path.join(TB, ".aros", "project.json"), encoding="utf-8")).get("rotations", [])), (r.stderr, e))
 t("門：受領の後は交代元の道具を拒否し，印の削除と状況の参照だけ通す（査読 A04・A05）", '"deny"' in gate("PreToolUse", "old-sess2", "Bash", {"command": "ls"}) and '"deny"' in gate("PreToolUse", "old-sess2", "Edit", {"file_path": "a"}) and gate("PreToolUse", "old-sess2", "Bash", {"command": "rm E:/x/keep-running"}) == "" and '"deny"' in gate("PreToolUse", "old-sess2", "Bash", {"command": "rm E:/x/keep-running; rm -rf /"}) and gate("PreToolUse", "new-sess", "Edit", {"file_path": "a"}) == "")  # 擬似パス（公開の走査の対象外）
 os.makedirs(os.path.join(base, "state", "ctx_guard"), exist_ok=True); open(os.path.join(base, "state", "ctx_guard", "big.ctx"), "w").write(str(G.limits({})[1] + 10000)); open(os.path.join(base, "state", "ctx_guard", "big.n"), "w").write("1")

@@ -512,6 +512,76 @@ def paused_why(th, tool, inp, mode):
     return f"[AROS] テーマは停止中（{pj.get('paused_why', '')}）．ユーザーが再開を指示するまで書き込み・実行をしない（再開は aros.py resume）．"
 
 
+def _proc_ctime(pid):
+    """処理 pid の作成の時刻（FILETIME）．権限で開けない処理も，処理の一覧（NtQuerySystemInformation）から読む．分からなければ None．
+    門は site-packages を読まない形（python -I -S）で動くので psutil は使えない（監査 0.5.18 の再監査の中1）"""
+    import ctypes
+    try:
+        f = ctypes.WinDLL("ntdll").NtQuerySystemInformation; size = 1 << 20; got = ctypes.c_ulong()
+        if ctypes.sizeof(ctypes.c_void_p) != 8: return None  # 下の位置は 64 ビット版の配置
+        for _ in range(6):
+            buf = ctypes.create_string_buffer(size); rc = f(5, buf, ctypes.c_ulong(size), ctypes.byref(got)) & 0xFFFFFFFF
+            if rc != 0xC0000004: break  # 0xC0000004＝置き場が小さい
+            size = max(size * 2, got.value + 65536)
+        if rc: return None
+        p = 0
+        while p + 88 <= size:
+            if int.from_bytes(buf[p + 80:p + 88], "little") == pid: return int.from_bytes(buf[p + 32:p + 40], "little") or None
+            n = int.from_bytes(buf[p:p + 4], "little")
+            if not n: return None
+            p += n
+    except Exception: pass
+    return None
+
+
+def _reused(o, ct, f):
+    """登録 o（ファイル f）の番号を，作成の時刻 ct（FILETIME）の別の処理が使い回しているか．壊れた登録は，登録の更新より 120 秒を超えて後に作られた処理なら使い回しとする"""
+    if o.get("bad"):
+        try: return ct > (os.path.getmtime(f) + 11644473600 + 120) * 10 ** 7
+        except OSError: return False
+    return str(o.get("procStart") or "").isdigit() and abs(int(o["procStart"]) - ct) > 2 * 10 ** 7
+
+
+def sess_live(sid, quiet=120):
+    """会話 sid が動いているか．True：登録（~/.claude/sessions）の処理が生きているか，記録が quiet 秒以内に進んだ．False：どちらも無い．None：調べられない（動いているとみなす側に倒す）．
+    PC の再起動で交代先が消えた後も受領済みの票だけを見て交代元を止め続け，テーマを進める会話が 0 本になった（12/29 届け出 6dbb1161）"""
+    _imp(); import ctypes
+    s = str(sid or "").lower(); home = os.path.expanduser("~"); d = os.environ.get("AROS_SESS_DIR") or os.path.join(home, ".claude", "sessions")
+    try: names = os.listdir(d)
+    except OSError: return None
+    for n in names:
+        if not n.endswith(".json"): continue
+        try: o = json.load(open(os.path.join(d, n), encoding="utf-8"))
+        except ValueError: o = {"sessionId": s, "pid": n[:-5], "bad": 1}  # 空・書き換えの途中：名前の番号の処理が無いか，登録より後に作られていれば飛ばし，他は判定しない（PC の停止で空の登録が残る）
+        except OSError: continue
+        if not isinstance(o, dict) or str(o.get("sessionId") or "").lower() != s: continue
+        try: pid = int(o.get("pid") or 0)
+        except (TypeError, ValueError): return None
+        if os.name != "nt":
+            try: os.kill(pid, 0); return True
+            except ProcessLookupError: continue
+            except OSError: return True
+        k = ctypes.WinDLL("kernel32", use_last_error=True); k.OpenProcess.restype = ctypes.c_void_p
+        h = k.OpenProcess(0x1000, False, pid)
+        if not h:
+            if ctypes.get_last_error() == 87: continue  # その番号の処理は無い
+            ct = _proc_ctime(pid)  # 権限で開けない処理：再起動の後に別の処理が番号を使うと，消えた会話が動いて見えた（監査 0.5.18 の中1）
+            if ct and _reused(o, ct, os.path.join(d, n)): continue
+            return None if o.get("bad") else True
+        try:
+            code = ctypes.c_ulong(); t = [ctypes.c_ulonglong() for _ in range(4)]; H = ctypes.c_void_p(h)
+            if k.GetExitCodeProcess(H, ctypes.byref(code)) and code.value != 259: continue
+            if k.GetProcessTimes(H, *(ctypes.byref(x) for x in t)) and _reused(o, t[0].value, os.path.join(d, n)): continue
+            return None if o.get("bad") else True
+        finally: k.CloseHandle(ctypes.c_void_p(h))
+    root = os.environ.get("AROS_TRANSCRIPTS") or os.path.join(home, ".claude", "projects")
+    for p in glob.glob(os.path.join(glob.escape(root), "*", glob.escape(s) + ".jsonl")):
+        try:
+            if time.time() - os.path.getmtime(p) < quiet: return True
+        except OSError: return None
+    return False
+
+
 def pre(j):
     _imp()
     sid, tool, inp = sid_of(j), j.get("tool_name") or "", j.get("tool_input") or {}
@@ -526,10 +596,17 @@ def pre(j):
         w = None if tool in ("SubagentHandback", "StructuredOutput") else paused_why(th, tool, inp, mode)  # 停止の時に動いていた内部エージェントの報告は通す（監査 fix18-5）
         return deny(w) if w else None
     st = jl(os.path.join(D, sid + ".json"), {}) or {}
-    for p, r in rotations():  # 交代票
+    rots = sorted(rotations(), key=lambda x: -(x[1].get("accepted_t") or 0))  # この会話からの受領済みの票が複数あれば（取り戻しの途中で別の会話へ移った），最後に受領された票で案内する
+    for p, r in rots:  # 交代票
         if r.get("from") == sid and r.get("status") == "accepted":
-            ok = tool == "TaskStop" or only_sh(tool, inp, "status", "now", "check", "report", "list", "issue", "keep-rm")
+            ok = tool == "TaskStop" or only_sh(tool, inp, "status", "now", "check", "report", "list", "issue", "keep-rm", "reclaim")
             if not ok:
+                try:  # 案内を選ぶだけの判定：例外でも下の拒否まで必ず進む（監査 0.5.18 の低4）
+                    nx = [q for _, q in rots if q.get("from") == r.get("to") and q.get("status") == "accepted"]; half = [q for q in nx if q.get("reclaim_of") == r["tag"]]
+                    gone = bool(r.get("to")) and len(nx) == len(half) and (bool(half) or sess_live(r["to"]) is False)  # 交代先が更に交代していれば案内しない．取り戻しの途中で止まっていれば案内する
+                except Exception: gone = False
+                if gone:
+                    return deny(f"[AROS] この会話の作業は交代票 {r['tag']} で会話 {str(r['to'])[:8]} へ移ったが，その会話の処理は動いていない（PC の再起動などで消えた）．ユーザーがこの会話に書いたのなら，`python -X utf8 \"{(r.get('aros') or 'aros.py')}\" reclaim {r['tag']}` を実行して担当を取り戻し，作業を続ける（別の命令をつながない）．常駐の監視の通知などで動いただけなら，何もせずに終える．")
                 return deny(f"[AROS] この会話の作業は交代票 {r['tag']} で新しい会話へ移った（{time.strftime('%H:%M', time.localtime(r.get('accepted_t', r['t'])))}）．二重の実行を防ぐため，この会話では道具を使わない（続行の印は受領の処理が扱う）．一行で報告して応答を終える．続行の印の削除・背景の処理の停止・不具合の届け出（aros.py issue）だけは通す．")
         elif r.get("status") == "pending" and r.get("from") != sid and r["tag"] not in st.get("not_tags", []):
             tp = j.get("transcript_path") or ""
