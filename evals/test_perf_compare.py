@@ -3,7 +3,7 @@
 (c) 日本時間の日付で期間（旧方式 ～12/13，移行 12/14～15，AROS 12/16～）に振り分ける．(d) Sonnet は 0.6 倍．
 (e) 内部エージェントの応答は主管と分け，重みは期間の合計に入る．(f) 書き込み（Write・Edit）を数える．
 (g) 2 回目は（大きさ，時刻）が同じ記録を読み直さず同じ結果を返す．(h) release-check の合格で env/publish.py --push を呼ぶ（逐次 push）．"""
-import importlib.util, json, os, re, tempfile
+import importlib.util, json, os, re, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sp = importlib.util.spec_from_file_location("pc", os.environ.get("AROS_TEST_PC") or os.path.join(ROOT, "env", "perf_compare.py")); P = importlib.util.module_from_spec(sp); sp.loader.exec_module(P)
 ok = True
@@ -70,13 +70,13 @@ with tempfile.TemporaryDirectory() as d:  # (k) 重みを丸めずに比べる�
     chk("(k5) 費用の計算がその重みを使う（読み 1000 の差が 100 と 50 と 25）", [round(one(base, m) - 1010, 6) for m in ("claude-opus-4-8", "claude-opus-5-6", "claude-fable-5-2")] == [100, 50, 25])
 src = open(os.path.join(ROOT, "aros.py"), encoding="utf-8").read()
 ide = "<ide_opened_file>The user opened the file e:\\x\\a.py in the IDE.\nThis may or may not be related.</ide_opened_file>"
-mach = [ide + "AROS テーマ「x」（E:\\y）の続き．", ide + "\n" + ide + " 前の会話（410500a3）は Claude Code のアカウントの切り替えで続けられなくなった",  # 擬似パス
-        "前の会話（0e9c7531）は利用制限で止まり，解除の後に", "前の会話は文脈が大きくなったため交代した．引継ぎ E:\\a を読み",  # 擬似パス
+mach = [ide + "AROS テーマ「x」（E:\\y）の続き．", ide + "\n" + ide + " 前の会話（1234abcd）は Claude Code のアカウントの切り替えで続けられなくなった",  # 擬似パス
+        "前の会話（1234abce）は利用制限で止まり，解除の後に", "前の会話は文脈が大きくなったため交代した．引継ぎ E:\\a を読み",  # 擬似パス
         "続きをお願いします。（利用制限が解けたので自動で再開した．keep-running の", "続きをお願いします．（利用制限の解除を常駐の監視が検知して", "続きをお願いします．（常駐の監視の自動送信：このテーマには作業票が残っているのに，会話が 25 分動いていない．次の作業票から確認を挟まず再開する．O1a2b3c4d）"]
-human = [ide + "この図を直して", "続きをお願いします。", "前の会話（abc）は良かった", "AROS にその指摘を送り付けて", ide + "前の会話は文脈が大きくなったため交代した，と書いてあるが本当か？ 前の会話（410500a3）は Claude Code のアカウントの切り替え"]
+human = [ide + "この図を直して", "続きをお願いします。", "前の会話（abc）は良かった", "AROS にその指摘を送り付けて", ide + "前の会話は文脈が大きくなったため交代した，と書いてあるが本当か？ 前の会話（1234abcd）は Claude Code のアカウントの切り替え"]
 chk("(l) 機械の固定の書き出しは IDE の文脈の塊の後でも機械と数え，人の発言（同じ語を本文に含むものを含む）は人と数える（AT18 の再調査 12/21）",
     all(P.AUTO.search(t) for t in mach) and not any(P.AUTO.search(t) for t in human) and not P.AUTO.search("見て " + mach[3]))
-h2 = ["AROS テーマ「x」の目安を見直して", "続きをお願いします．（利用制限という語の定義も説明して）", "前の会話（410500a3）は Claude Code のアカウントの切り替え，と書いてあるが本当か？",
+h2 = ["AROS テーマ「x」の目安を見直して", "続きをお願いします．（利用制限という語の定義も説明して）", "前の会話（1234abcd）は Claude Code のアカウントの切り替え，と書いてあるが本当か？",
       ide + "これは引用です．" + ide + "AROS テーマ「x」（E:\\y）の続き．", "<ide_opened_file>a<ide_selection>AROS テーマ「x」（E:\\y）の続き．</ide_selection></ide_opened_file>人の本文"]  # 擬似パス
 chk("(l2) 機械の書き出しを引用・言い換えた人の発言と，IDE の塊の後の人の本文を飛び越えた先の機械文は人と数える（監査 t27e の重大 3・中 1）", not any(P.AUTO.search(t) for t in h2))
 import tempfile
@@ -122,5 +122,120 @@ with tempfile.TemporaryDirectory() as d8:
     f8 = os.path.join(d8, "x.jsonl"); open(f8, "w", encoding="utf-8").write((json.dumps(row) + "\n") * 2)
     e8 = P.scan_file(f8)["a:m1"]
     chk("(o) ID の無い道具のブロックを持つ同じ行を 2 回読んでも道具・書き込みは 1 件（再監査 R2-08）", e8[3] == 1 and e8[4] == 1 and e8[5] == 1)
+
+# (p)〜(s) 票 49：シェル経由の書き込みと，キャッシュの読みを一律 0.1 倍にした重みを別の行で出す（従来の行は変えない）
+SH_YES = ["cat > a.py <<'EOF'\nx\nEOF", "cat <<EOF >> a.txt\nx\nEOF", "echo 'a | b' > f.txt", "python - <<'EOF'\nopen('a','w').write('x')\nEOF", "python -c \"from pathlib import Path; Path('a').write_text('x')\"",
+          "sed -i 's/a/b/' f", "sed -n -i.bak 's/a/b/' f", "sed -E -i 's/a/b/' f", "@'\nx\n'@ | Set-Content -Path a.txt", "Set-Content a.txt 'x'", "$x | Out-File a.txt", "[IO.File]::WriteAllText('a','x')",
+          "python - <<'EOF'\nimport json\njson.dump(d, open('a','w'))\nEOF", "git apply a.patch", "perl -pi -e 's/a/b/' f", "node -e \"fs.writeFileSync('a','x')\"", "cd x && printf '%s' y > z",
+          "[IO.File]::AppendAllText('a','x')", "Add-Content a.txt 'x'", "python -c \"open('a','wb').write_bytes(b'')\"", "f.writelines(L)", "node -e \"fs.writeFile('a','x',f)\"",
+          "cat <<'EOF' | tee a.py\nx\nEOF", "echo x | tee -a a.txt", "sed -e 's/a/b/' -i f", "perl -0777 -i -pe 's/a/b/' f", "@'\nx\n'@ > a.py",
+          "echo x > E:/r/keep_running/abc; echo y > a.txt", "echo x > hooks/keep-running.js",  # 擬似パス
+          "Set-Content result.txt 'keep_running'", "echo x > report_keep_running.md", "Set-Content -Encoding utf8 a.txt 'E:/r/keep_running/a'", "python -c \"open('a','w').close()\"", "python -c \"f=open(os.path.join(d,'a'), mode='wb'); print('x',file=f)\"",  # 擬似パス
+          "python -c \"import json,sys; json.dump({},open('a','w')); print(sys.stdout)\"", "grep -n x a.txt; python -c \"p.write_text('x')\"",
+          "grep -n x a.txt | python -c \"open('o','w').write('x')\"", "K=E:/r/keep_running; K=out.txt; echo x > \"$K\"", "echo a > E:/r/keep_running/a; sed -i 's/a/b/' src.py", "A=out.txt K=E:/r/keep_running/a; echo x > $A",  # 擬似パス
+          "Set-Content -AsByteStream out.txt 'E:/r/keep_running/a'", "gci E:/r/keep_running; Select-String 'x' a.txt | % { $sw.Write($_) }",  # 擬似パス
+          "grep x a.txt | Set-Content out.txt", "cat a.txt 2>/dev/null > b.txt", "echo x 2>/dev/null >> f", "tee a.py <<'EOF'\nx\nEOF", "sed 's/a/b/' -i f", "p='out.txt'\nq='E:/r/keep_running/a'\nopen(p,'w').write('x')"]  # 擬似パス
+SH_NO = ["ls -la 2>/dev/null", "cat a.txt 2>&1 | head", "cat a > /dev/null", "echo 'a -> b'", "echo x >&2", "python x.py > log.txt 2>&1", "python - <<'EOF'\nprint(1)\nEOF", "grep -n 'Set-Content' a.ps1", "sed -n '1,5p' a.py",
+         "python -c \"import sys; sys.stdout.write('x')\"", "sys.stdout.buffer.write(b'x')", "git diff --stat", "Get-Content a.txt | Out-Null", "python -c \"print(json.dumps(d))\"", "cat a.txt > $null", "echo \"a > b\"", "sed 's/-i/x/' f", "", None,
+         "echo x > nul", "python -c \"import sys; sys.stderr.write('x')\"", "echo $((a >= 1))", "git apply -R --check p", "git apply --stat p", "echo x | tee /dev/null",
+         "echo '票' > E:/r/keep_running/abc", "K=E:/r/keep_running\necho '票' > \"$K/abc\"", "$S = 'E:/r/keep_running'; Set-Content \"$S/abc\" '票'", "Set-Content -Path E:\\r\\keep_running\\abc '票'",  # 擬似パス
+         "printf '票' > \"E:/r/keep_running/a\"; grep -q a .claude/keep-running || echo a >> .claude/keep-running",  # 擬似パス
+         "echo x > E:/r/KEEP_RUNNING/a", "python -c \"from pathlib import Path; Path('E:/r/keep_running/a').write_text('x')\"", "python -c \"open('E:/r/keep_running/a','w').write('x')\"", "[IO.File]::WriteAllText('E:/r/keep_running/a','x')",  # 擬似パス
+         "Set-Content -Value 'x' -LiteralPath E:/r/keep_running/a", "grep -F '.write(' a.py", "cat a | grep \"open('a','w')\"", "git apply --numstat p.patch", "echo x > \"/dev/null\"", "python -c \"open('a','r').read(); open('b')\"",  # 擬似パス
+         "sed -i '/owner: a; b/d' \"E:/r/.claude/keep-running\"", "K=E:/r/.claude/keep-running; sed -i.bak 's|a|b|' \"$K\"; ls", "d=E:/r/keep_running; f=$d/abc; [ -e $f ] || echo x > $f; cat $f", "K=\"$D\"/.claude/keep-running; echo x >> \"${K}\"",  # 擬似パス
+         "grep -n \"a\\|\\.write(\\|json.dump(\" a.py | cut -c1-9", "sed -e 's/a/b/' -i E:/r/keep_running/a",  # 擬似パス
+         "echo x > \"$CLAUDE_PROJECT_DIR\"/.claude/keep-running", "echo x >> \"$D\"/keep_running/abc", "python - <<'EOF'\np='E:/r/keep_running/a'\nopen(p,'w').write('x')\nEOF",  # 擬似パス
+         "python -c \"json.dump(d, open('E:/r/keep_running/a','w'))\"", "Add-Content E:/r/keep_running/a 'x'", "'x' | Out-File -FilePath E:/r/keep_running/a", "grep -n \"sed -i\" aros.py", "rg \"git apply\" docs/", "grep -E \"Out-File|Set-Content\" a.ps1",  # 擬似パス
+         "grep -rn 'apply_patch' .", "grep -n 'WriteAllText(' a.ps1", "grep -n \"echo .* > \" a.sh", "timeout 30 grep -rn \".write(\" .", "find . -name '*.py' | xargs grep -n '.write('", "sed 's/a/b/' f; ls -i f"]
+sw = getattr(P, "shell_write", None)
+bad = ["（関数が無い）"] if sw is None else [c for c in SH_YES if not sw(c)] + [c for c in SH_NO if sw(c)]
+chk(f"(p) 命令文がファイルへ書くかを見分ける（書く {len(SH_YES)} 件・書かない {len(SH_NO)} 件）{bad if bad else ''}", not bad)
+KS, KT, KU, KR = "シェル経由の書き込み（推定）", "重み付きトークン/書き込み（シェル経由を含む．万）", "重み付きトークン（読みを一律 0.1．百万）", "重み付きトークン/書き込み（シェル経由を含む・読みを一律 0.1．万）"
+with tempfile.TemporaryDirectory() as d:
+    def row(uid, mid, blocks, read, model="claude-opus-5-6"):
+        return {"type": "assistant", "timestamp": "2026-12-17T03:00:00Z", "uuid": uid, "message": {"id": mid, "model": model, "content": [{"type": "tool_use", "id": b, "name": n, "input": i} for b, n, i in blocks],
+                "usage": {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": read}}}
+    r1 = row("v1", "q1", [("b1", "Bash", {"command": SH_YES[0]}), ("b2", "Edit", {})], 40_000_000); r2 = row("v2", "q1", [("b3", "PowerShell", {"command": "Set-Content a 'x'"}), ("b4", "Bash", {"command": "ls"}), ("b5", "Read", {"command": SH_YES[0]})], 40_000_000)
+    r3 = row("v3", "q2", [("b6", "Write", {})], 10_000_000, "claude-opus-4-8")
+    wr(os.path.join(d, "a.jsonl"), [r1]); wr(os.path.join(d, "b.jsonl"), [r1, r2, r3])
+    ea, eb = P.scan_file(os.path.join(d, "a.jsonl")), P.scan_file(os.path.join(d, "b.jsonl")); n3 = P.PERIODS[2][0]
+    x, y = P.compare([(False, ea), (False, eb)], {})[n3], P.compare([(False, eb), (False, ea)], {})[n3]
+    chk("(q) シェル経由は別の行で数え，従来の書き込み・道具の行は変えない（複製・部分記録でも 1 回）", x == y and x.get(KS) == 2 and x["ファイルの書き込み"] == 2 and x["道具の呼び出し"] == 6)
+    chk("(r) 読みを一律 0.1 にした重みは別の行で，従来の重みはモデル別のまま（4000 万の読み：200 万と 400 万，旧いモデルの 1000 万は両方 100 万）", x["重み付きトークン（百万）"] == 3.0 and x.get(KU) == 5.0)
+    chk("(r2) 比の行は書き込みとシェル経由の和で割る（300 万/4＝75 万，500 万/4＝125 万）", x.get(KT) == 75.0 and x.get(KR) == 125.0 and x["重み付きトークン/書き込み（万）"] == 150.0)
+    txt = P.render(P.compare([(False, eb)], {})); chk("(r3) 報告の表と注に新しい行が出る", f"| {KS} |" in txt and f"| {KR} |" in txt and "シェル経由" in txt.split("注：")[1])
+    cp = os.path.join(d, "c.json"); P.scan([d], cp); rs = P.compare(P.scan([d], cp), {})[n3]; chk("(s) キャッシュから読んでも同じ値", rs == x)
+    if hasattr(P, "SHELL_W"):
+        v0 = P.cache_ver(); keep = P.SHELL_W; P.SHELL_W = re.compile("x"); v1 = P.cache_ver(); P.SHELL_W = keep; chk("(s2) 見分けの規則を変えたら古いキャッシュを使わない", v0 != v1)
+    else: chk("(s2) 見分けの規則を変えたら古いキャッシュを使わない", False)
+
+import time as _t
+slow = []
+for nm, c in (("改行", "\n" * 100000), ("echo", "echo " * 20000), ("行をまたぐ引用符", "echo 'a\nb' \"c\nd\" " * 5000), ("閉じない引用符", "echo '" * 20000), ("空白", "sed " + " " * 100000), ("cat と tee", "cat a | " * 12000), ("印の反復", "echo x > keep_running/a\n" * 4000), ("open", "open(" * 20000), ("open の引数", "open(a" + "(b)" * 30000), ("印の変数", "K=keep_running\n" * 7000 + "echo x > $K\n" * 100), ("書き込み先の無い命令", "ls keep_running/a\nSet-Content -Value " + "a" * 350), ("同じく引用符", "ls keep_running/a\nSet-Content -Value " + "'a'" * 120), ("印の変数の種類", "".join(f"K{i}=keep_running\n" for i in range(4000)) + "echo x > $K1\n" * 3000), ("代入", "a=" * 50000 + "keep_running"), ("検索と引用符", "keep_running\ngrep " + "'a' \"b\" .write( " * 7000), ("印への sed", "sed -i s/a/b/ keep_running/a\n" * 3000)):
+    t0 = _t.perf_counter(); P.shell_write(c); e = _t.perf_counter() - t0
+    if e > 10: slow.append((nm, round(e, 1)))
+chk(f"(t) 約 10 万字の命令文でも見分けが 10 秒以内に終わる{slow if slow else ''}", not slow)
+with tempfile.TemporaryDirectory() as d:  # (u) 同じ道具の ID で値が違う記録（入力が空の部分記録）は，読む順に依らず大きい方を採る
+    a, b = row("w1", "z1", [("k1", "Bash", {})], 0), row("w2", "z1", [("k1", "Bash", {"command": SH_YES[0]})], 0); F = {}
+    for nm, rows in (("a", [a]), ("b", [b]), ("ab", [a, b]), ("ba", [b, a])): F[nm] = os.path.join(d, nm + ".jsonl"); wr(F[nm], rows)
+    S = {nm: P.scan_file(fp) for nm, fp in F.items()}; got = [P.compare([(False, S[i]) for i in g], {})[n3][KS] for g in (("a", "b"), ("b", "a"), ("ab",), ("ba",))]
+    chk(f"(u) 値の違う同じ道具は順に依らず 1 件 {got}", got == [1, 1, 1, 1])
+    so, ha = row("w3", "z2", [], 10_000_000, "claude-sonnet-5-6"), row("w4", "z3", [], 10_000_000, "claude-haiku-5-5"); wr(F["a"], [so, ha]); g = P.compare([(False, P.scan_file(F["a"]))], {})[n3]
+    chk("(u2) 読みを一律 0.1 にした重みにもモデルの倍率（0.6・0.2）が掛かる", g[KU] == 0.8 and g["重み付きトークン（百万）"] == 0.5)
+    # (w) 値の違う使用量の写しは，1 つの写し（従来の重みが最大の方）から両方の重みを採る．内部エージェントの分も一律の重みに入る
+    A_, B_ = row("w5", "z4", [], 20_000_000), row("w6", "z4", [], 0); B_["message"]["usage"]["input_tokens"] = 1_500_000
+    wr(F["a"], [A_]); wr(F["b"], [A_, B_]); sa, sb = P.scan_file(F["a"]), P.scan_file(F["b"]); g1, g2 = (P.compare([(False, i), (False, j)], {})[n3] for i, j in ((sa, sb), (sb, sa)))
+    chk("(w) 値の違う写しでは両方の重みを同じ写しから採る（どちらの順でも 150 万）", g1 == g2 and g1[KU] == 1.5 and g1["重み付きトークン（百万）"] == 1.5)
+    g = P.compare([(True, sa)], {"2026-12-17": 3})[n3]; chk("(w2) 内部エージェントの分も一律 0.1 の重みに入り，commit の行は変わらない", g[KU] == 2.0 and g["重み付きトークン（百万）"] == 1.0 and g["commit"] == 3 and g["重み付きトークン/commit（万）"] == 33.3)
+    wr(F["a"], [row("w7", "z5", [("k5", "Bash", {"command": SH_YES[0]}), ("k6", "Bash", {"command": SH_YES[1]})], 20_000_000)])  # (w3) 内部エージェントのシェル書き込みも件数と比に入る
+    g = P.compare([(True, P.scan_file(F["a"]))], {})[n3]; chk("(w3) 内部エージェントのシェル経由の書き込みも件数と比に入る（100 万/2＝50 万，200 万/2＝100 万）", g[KS] == 2 and g[KT] == 50.0 and g[KR] == 100.0)
+    # (x) 会話の記録（.jsonl）を保存先にすると止める
+    x0 = open(F["a"], encoding="utf-8").read()
+    for op in ("--cache", "--out"):
+        r = subprocess.run([sys.executable, "-X", "utf8", P.__file__, "--root", d, "--repos", d, "--cache", os.path.join(d, "c9.json"), op, F["a"]], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        chk(f"(x) {op} に会話の記録を指すと，書かずに止まる", r.returncode != 0 and open(F["a"], encoding="utf-8").read() == x0); open(F["a"], "w", encoding="utf-8").write(x0)
+    # (y) 保存先のフォルダを作れない・保存の途中で中断・中身の壊れたキャッシュ
+    fl = os.path.join(d, "file"); open(fl, "w").close(); d3 = os.path.join(d, "r3"); os.makedirs(d3); wr(os.path.join(d3, "a.jsonl"), [A_])
+    try: y1 = len(P.scan([d3], os.path.join(fl, "sub", "c.json"))) == 1
+    except Exception: y1 = False
+    chk("(y) 保存先のフォルダを作れなくても集計は続ける", y1)
+    cp = os.path.join(d, "c3.json"); P.scan([d3], cp); cj = json.load(open(cp, encoding="utf-8")); [v.update(ev=[]) for k_, v in cj.items() if k_ != "_v"]; json.dump(cj, open(cp, "w", encoding="utf-8"))
+    try: y2 = P.compare(P.scan([d3], cp), {})[n3][KU] == 2.0
+    except Exception: y2 = False
+    chk("(y2) 中身の型が壊れたキャッシュは読み直す", y2)
+    jd = P.json.dump
+    def half(o, fh, **k): fh.write("{"); raise KeyboardInterrupt
+    try:
+        P.json.dump = half
+        try: P.scan([d3], cp)
+        except KeyboardInterrupt: pass
+    finally: P.json.dump = jd
+    chk("(y3) 保存の途中で中断しても一時ファイルを残さない", not [f for f in os.listdir(d) if f.endswith(".tmp")])
+    # (v) 途中保存：失敗しても走査を続けて一時ファイルを残さず，途中で止まっても読んだ分が残る
+    d2 = os.path.join(d, "r"); os.makedirs(d2)
+    for i in range(3): wr(os.path.join(d2, f"{i}.jsonl"), [row(f"x{i}", f"y{i}", [], 0)])
+    cp = os.path.join(d, "c2.json"); rt, rr, rs_ = P.time.time, P.os.replace, P.scan_file; clk = [0]
+    def tick(): clk[0] += 1000; return clk[0]
+    def deny(a, b): raise PermissionError("使用中")
+    try:
+        P.time.time = tick; P.os.replace = deny
+        try: n_ok = len(P.scan([d2], cp)) == 3
+        except Exception as e: n_ok = False
+        P.os.replace = rr; chk("(v) 保存先が使用中でも走査を終え，一時ファイルを残さない", n_ok and not [f for f in os.listdir(d) if f.endswith(".tmp")])
+        cnt = [0]
+        def third(p):
+            cnt[0] += 1
+            if cnt[0] == 3: raise KeyboardInterrupt
+            return rs_(p)
+        P.scan_file = third
+        try: P.scan([d2], cp)
+        except KeyboardInterrupt: pass
+        saved = json.load(open(cp, encoding="utf-8")) if os.path.exists(cp) else {}
+        chk("(v2) 途中で止まっても，それまでに読んだ記録がキャッシュに残る", len([k for k in saved if k != "_v"]) == 2)
+    finally: P.time.time, P.os.replace, P.scan_file = rt, rr, rs_
+v0 = P.cache_ver(); keep = P.SHELL_W; P.SHELL_W = re.compile(keep.pattern); v1 = P.cache_ver(); P.SHELL_W = keep
+chk("(s3) 規則の旗（大文字小文字）を変えても古いキャッシュを使わない", v0 != v1)
+for nm in ("ASSIGN", "KEEP_MARK", "GREP"):
+    keep = getattr(P, nm, None); v0 = P.cache_ver(); setattr(P, nm, re.compile("x")); v1 = P.cache_ver(); setattr(P, nm, keep); chk(f"(s4) 印・検索の見分けの規則（{nm}）を変えても古いキャッシュを使わない", v0 != v1)
 
 print("全て合格" if ok else "不合格あり"); raise SystemExit(0 if ok else 1)
