@@ -41,9 +41,22 @@ STALE_HOURS = 12
 CONFIG_PATH = os.environ.get("AROS_CONFIG") or os.path.join(os.path.expanduser("~"), ".aros", "config.json")
 
 
+def rtext(p):
+    """文字列を読む．Windows は置き換え（write_atomic の os.replace）の最中の読み取りを PermissionError で拒否するので，約 1 秒まで読み直す（12/30 届け出 09ef8ce6：受領待ちの rotate が落ちた．再現では 7969 回中 182 回）"""
+    for i in range(21):
+        try:
+            with open(p, encoding="utf-8") as f: return f.read()
+        except PermissionError:
+            if i == 20 or os.path.isdir(p): raise  # フォルダは待っても読めない
+            time.sleep(0.05)
+
+
+def jload(p): return json.loads(rtext(p))
+
+
 def _cfg():  # 導入先ごとの設定（setup が作る）．無ければ標準の場所を使う．優先順：環境変数 > 設定 > 既定
     if not os.path.exists(CONFIG_PATH): return {}
-    try: return json.load(open(CONFIG_PATH, encoding="utf-8"))
+    try: return jload(CONFIG_PATH)
     except Exception as e:  # 黙って既定へ切り替えると共有台帳が分裂するので止める（監査 G3）
         sys.stderr.write(f"AROS：設定 {CONFIG_PATH} が読めない（{e}）．直すか消してから `aros.py setup`\n"); sys.exit(2)
 
@@ -61,9 +74,11 @@ def _cfg_refresh(log=None):
     if mt is None:  # 設定のファイルが消えた：home などを失わないよう旧い設定のまま続ける（監査 670b375-7）
         if log is not None: log.append(f"設定 {CONFIG_PATH} が無い：旧い設定のまま続ける")
         _CFG_MT[0] = mt; return
-    try:
-        with open(CONFIG_PATH, encoding="utf-8") as h: new = json.load(h)
-    except Exception as e: new = e  # with で閉じる（例外が開いたファイルを掴み続け，Windows で設定の削除・置換を妨げた）
+    try: new = jload(CONFIG_PATH)
+    except OSError as e:  # 開けないだけ：更新時刻を覚えず，次の周回で読み直す（1 回の拒否で旧い設定に固定された．12/30 監査）
+        if log is not None and _CFG_MT[1:] != [mt]: log.append(f"設定 {CONFIG_PATH} を開けない（{type(e).__name__}）：次の周回で読み直す"); _CFG_MT[1:] = [mt]
+        return
+    except Exception as e: new = e  # rtext が閉じる（例外が開いたファイルを掴み続け，Windows で設定の削除・置換を妨げた）
     if not isinstance(new, dict):  # 壊れた設定：記録は 1 回にとどめる（同じ更新時刻では読み直さない）
         if log is not None: log.append(f"設定 {CONFIG_PATH} を読み直せない（{type(new).__name__}）：旧い設定のまま続ける")
         _CFG_MT[0] = mt; return
@@ -176,7 +191,6 @@ def write_atomic(path, text):  # 書き込みの途中で落ちても壊れた J
             time.sleep(0.05 * (1 + i % 5))
 
 
-def jload(p): return json.load(open(p, encoding="utf-8"))
 def jsave(p, o): write_atomic(p, json.dumps(o, ensure_ascii=False, indent=1) + "\n")
 
 
@@ -257,7 +271,7 @@ def caller_session():
     hits = []
     for f in glob.glob(os.path.join(STATE_DIR, "calls", "*.json")):
         try:
-            r = json.load(open(f, encoding="utf-8"))
+            r = jload(f)
             # 窓は 60 秒：負荷時は門の記録から本体の起動までに 10 秒を超え，交代の受領が会話を特定できず失敗した（12/15 R3fd4fdba）
             if time.time() - r.get("t", 0) >= CALL_WINDOW or "aros.py" not in r.get("cmd", ""): continue
             w = _words(r["cmd"])
@@ -2385,7 +2399,7 @@ def takeover(tag):
             ev(c, 0, "takeover", f"{tag} {r.get('from')}→{me}" + (f"（元の交代元 {','.join(p[:8] for p in prev)} も）" if prev else ""))
         write_now(c, root, fresh=True)  # 新しい会話の NOW に旧い会話向けの交代の節を載せない（監査 a395a8c-5）
         out += ["", "## 目的（governance/CHARTER.md の冒頭）", head(os.path.join(root, "governance", "CHARTER.md"), 1200), ""]
-        cm = os.path.join(root, "CLAUDE.md"); nw = open(os.path.join(root, "management", "NOW.md"), encoding="utf-8").read()
+        cm = os.path.join(root, "CLAUDE.md"); nw = rtext(os.path.join(root, "management", "NOW.md"))
         if _now_imported(root):  # 開始時に読み込み済みの NOW を再掲しない（票 24：文脈の重複）．変わり得る要対処だけ示す
             k = nw.find("\n## 要対処")
             out.append("現在の状況・前回の引継ぎは開始時に CLAUDE.md が読み込んだ management/NOW.md のとおり（再掲しない）．" + ("\n\n## " + nw[k:].split("\n## ", 2)[1] if k >= 0 else ""))
@@ -2433,7 +2447,7 @@ def _sess_live(sid, quiet=120):
     except OSError: return None
     for n in names:
         if not n.endswith(".json"): continue
-        try: o = json.load(open(os.path.join(d, n), encoding="utf-8"))
+        try: o = jload(os.path.join(d, n))
         except ValueError: o = {"sessionId": s, "pid": n[:-5], "bad": 1}  # 空・書き換えの途中：名前の番号の処理が無いか，登録より後に作られていれば飛ばし，他は判定しない（PC の停止で空の登録が残る）
         except OSError: continue
         if not isinstance(o, dict) or str(o.get("sessionId") or "").lower() != s: continue
@@ -4435,6 +4449,7 @@ def screen_usable():
         if os.environ.get("AROS_WTS_STATE") or w.WTSQuerySessionInformationW(None, sid.value, 8, ctypes.byref(buf), ctypes.byref(n)):  # 8＝WTSConnectState．試験は AROS_WTS_STATE で差し替える
             if os.environ.get("AROS_WTS_STATE"): st_ = int(os.environ["AROS_WTS_STATE"])
             else: st_ = ctypes.cast(buf, ctypes.POINTER(ctypes.c_int))[0]; w.WTSFreeMemory(buf)
+            if st_ != 0 and _rdp_incoming(): return False  # 利用者の接続の途中：付け替えると接続を奪う．次の周回で見直す
             if st_ != 0: return _secure_screen(sid.value, f"切断（状態 {st_}）") if _tscon_ok() else False  # 0＝WTSActive 以外（切断 4 など）．票 21：管理者の監視はコンソールへ付け替えて画面を確保する
         h = u.OpenInputDesktop(0, False, 0x0100)
         if not h: return False
@@ -4444,6 +4459,26 @@ def screen_usable():
             return _secure_screen(sid.value, "描画の停止（クライアントの最小化）") if _tscon_ok() else False
         return True
     except Exception: return True  # 判定できなければ従来どおり試す
+
+
+_RDP_SEEN = {}  # 3389 番の接続（相手の番地と番号）→ 最初に見た時刻
+_RDP_LOG_T = [0.0]
+
+
+def _rdp_incoming():
+    """RDP の接続を受けている最中か（3389 番に確立した TCP がある）．切断から再接続の成立までも状態は「切断」のままで，負荷が高いと約 30 秒続く（12/30 23:57）．
+    この間に tscon でコンソールへ付け替えると，利用者の接続を奪う．調べられなければ従来どおり付け替える．
+    同じ接続が 5 分を超えて残るのは途中ではない（別の利用者の画面・接続だけを保つ端末）ので数えない：交代が永久に止まる（監査 12/31-中1）．見送りは 10 分に 1 回まで記録する"""
+    v = os.environ.get("AROS_RDP_INCOMING")
+    if v: return v == "1"
+    try:
+        import psutil
+        t = time.time(); cur = {tuple(c.raddr or ()) for c in psutil.net_connections(kind="tcp") if c.status == "ESTABLISHED" and c.laddr and c.laddr.port == 3389}
+        for k in set(_RDP_SEEN) - cur: del _RDP_SEEN[k]
+        new = [k for k in cur if t - _RDP_SEEN.setdefault(k, t) < 300]
+        if new and t - _RDP_LOG_T[0] >= 600: _RDP_LOG_T[0] = t; _tscon_log("付け替えを見送った：RDP の接続の途中（3389 番に確立した TCP がある）")
+        return bool(new)
+    except Exception: return False
 
 
 def screen_rendering():
@@ -4577,7 +4612,8 @@ def _resource_tick(st, log, now_t=None):
             except Exception: pass
         return
     w0 = time.time(); now_t = w0 if now_t is None else now_t
-    cpu = psutil.cpu_percent(interval=None); vm = psutil.virtual_memory(); cf = commit_free_gb()
+    # interval=None は前回の値をスレッドごとに持つ．見張りは毎回新しい糸で走るので差がほぼ 0 秒になり，CPU 100 % でも半分が「0 %」になった（12/31 実測 20 回中 11 回）．背景の糸なので 3 秒待って測る
+    cpu = psutil.cpu_percent(interval=float(os.environ.get("AROS_CPU_SAMPLE_S", "3"))); vm = psutil.virtual_memory(); cf = commit_free_gb()
     r = _RES  # 状態はプロセス内に持つ（st は周回ごとにファイルから読み直され，連続回数が残らない）
     was = r.get("cpu_p", False)
     r["hot"] = r.get("hot", 0) + 1 if cpu >= float(os.environ.get("AROS_CPU_HOT", "90")) else 0
@@ -7062,7 +7098,7 @@ def rotate_file(path):  # AROS のテーマでない会話の交代
 
 def rotate(root, extra=""):
     hp = os.path.join(root, "management", "HANDOFF.md")
-    if not os.path.exists(hp) or time.time() - os.path.getmtime(hp) > 1800 or "- 次の一手：" not in open(hp, encoding="utf-8").read():
+    if not os.path.exists(hp) or time.time() - os.path.getmtime(hp) > 1800 or "- 次の一手：" not in rtext(hp):
         raise Refuse("先に aros.py handoff で引継ぎを書く（30 分以内の引継ぎの項が要る）")
     head_ = (f"AROS テーマ「{jload(pj_path(root))['title']}」（{root}）の続き．前の会話は文脈が大きくなったため交代した．"
              f"現在の状況と前回の引継ぎは，このフォルダの CLAUDE.md が開始時に読み込む management/NOW.md にある（読み直さない）．確認を挟まず次の一手に着手する．")
@@ -7707,7 +7743,7 @@ def session_start(stdin_text):
         if r.returncode == 0 and r.stdout.strip(): return r.stdout
         warn = f"[AROS 警告] テーマに固定した版 .aros/aros.py が失敗した（終了コード {r.returncode}：{(r.stderr or '')[-200:]}）．本体の版で表示する．`aros.py upgrade` を検討．\n"
     c = db(root); write_now(c, root)
-    return warn + open(os.path.join(root, "management", "NOW.md"), encoding="utf-8").read()
+    return warn + rtext(os.path.join(root, "management", "NOW.md"))
 
 
 MUTATING = {"register", "pause", "resume", "directive", "migrate", "add", "next", "start", "done", "fail", "infeasible", "defer", "unstall", "supersede", "handoff", "lesson", "approve", "now", "upgrade", "rotate", "doctor", "criteria-reset", "request-approval", "rollback", "exp", "exp-flag", "replan"}

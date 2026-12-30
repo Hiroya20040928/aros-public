@@ -2,6 +2,7 @@
 採用の判定（部分・一部採用を含み，保留・不採用・問題なしを含まない），性質の分類，件数 10 未満の 0 は削らない，
 決着（採用＋却下）10 件以上で採用 0 の性質の型だけを drop に出す（保留は未決），最新の集計の drop が依頼文に入り，集計が無ければ依頼文は変わらない，依頼文の format が壊れない．"""
 import json, os, subprocess, sys, tempfile
+os.environ.setdefault("AROS_REVIEW_MIN_GB", "0")  # 試験は偽の Codex を使うので，PC の逼迫で結果を変えない
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "env"))
 import review_types as RT

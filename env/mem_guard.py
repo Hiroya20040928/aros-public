@@ -38,8 +38,9 @@ if os.name == "nt":
 
 def how_audit():
     """独立監査の案内の文．生成に失敗しても，拒否と警告を消さない（Codex 51-重大4・53-中2）"""
-    try: return f"独立監査（UD-131）は {review_cmd()} で代える．"
-    except Exception: return "独立監査（UD-131）は，経緯を切り離した手順で自分で直列に行う．"
+    w = "余裕が戻るまで，重い処理（Codex の査読・試験・内部エージェント）を起動も再試行もせず，自分が起動した背景の処理を止める（12/31 の枯渇）．"
+    try: return w + f"戻った後の独立監査（UD-131）は {review_cmd()} で代える．"
+    except Exception: return w + "独立監査（UD-131）は，経緯を切り離した手順で自分で直列に行う．"
 
 
 def review_cmd():

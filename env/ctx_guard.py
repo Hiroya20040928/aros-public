@@ -129,9 +129,20 @@ def only(cmd, *ok, tool=None):
     return bool(ks) and (not ok or ks <= set(ok))
 
 
+def _jr(p):
+    """JSON を読む．Windows は置き換えの最中の読み取りを PermissionError で拒否するので，約 0.5 秒まで読み直す（aros.py の jload と同じ．12/30 届け出 09ef8ce6）．拒否のまま既定の値へ倒すと，門が設定や会話の登録を無いものとして誤って判定する"""
+    _imp()
+    for i in range(11):
+        try:
+            with open(p, encoding="utf-8") as f: return json.load(f)
+        except PermissionError:
+            if i == 10 or os.path.isdir(p): raise
+            time.sleep(0.05)
+
+
 def cfg():
     _imp()
-    try: return json.load(open(CFG_P, encoding="utf-8"))
+    try: return _jr(CFG_P)
     except Exception: return {}
 
 
@@ -196,7 +207,7 @@ def sid_of(j): return "".join(ch for ch in str(j.get("session_id") or "x") if ch
 
 
 def jl(p, d=None):
-    try: return json.load(open(p, encoding="utf-8"))
+    try: return _jr(p)
     except Exception: return d
 
 
@@ -371,6 +382,12 @@ def emit(event, msg):  # 呼び出し元の標準出力の文字コードに依�
     sys.stdout.flush(); sys.stdout.buffer.write((json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": msg}}, ensure_ascii=False) + "\n").encode("utf-8")); sys.stdout.buffer.flush()
 
 
+def paused_q(th):
+    """停止中のテーマか．在るのに読めない（置き換えの最中）時も True を返し，遅い経路で確かめる（12/30 監査：読めないと素通しになった）"""
+    p = os.path.join(th, ".aros", "project.json"); b = rd(p, None)
+    return os.path.exists(p) if b is None else b'"paused"' in b
+
+
 def rd(p, d=""):
     try:
         with open(p, "rb") as f: return f.read()
@@ -486,12 +503,12 @@ def fast(raw):
             if os.listdir(ROT_D): return False
         except OSError: pass
         th = theme_of(field(raw, b"cwd"))
-        return not (th and b'"paused"' in rd(os.path.join(th, ".aros", "project.json"), b""))  # 停止中のテーマでは内部エージェントの書き込みも遅い経路で拒否する（チャットの査読 A16-H04）
+        return not (th and paused_q(th))  # 停止中のテーマでは内部エージェントの書き込みも遅い経路で拒否する（チャットの査読 A16-H04）
     try:
         if os.listdir(ROT_D): return False
     except OSError: pass
     sid = sid_b(field(raw, b"session_id")); th = theme_of(field(raw, b"cwd"))
-    if th and b'"paused"' in rd(os.path.join(th, ".aros", "project.json"), b""): return False
+    if th and paused_q(th): return False
     if err_new(sid): return False
     soft, hard, mt_, mo_ = limits_cached()
     np = os.path.join(D, sid + ".n"); n = int(rd(np, b"0") or 0) + 1; wr(np, str(n).encode())  # 回数（時刻は生存の記録）
@@ -551,7 +568,7 @@ def sess_live(sid, quiet=120):
     except OSError: return None
     for n in names:
         if not n.endswith(".json"): continue
-        try: o = json.load(open(os.path.join(d, n), encoding="utf-8"))
+        try: o = _jr(os.path.join(d, n))
         except ValueError: o = {"sessionId": s, "pid": n[:-5], "bad": 1}  # 空・書き換えの途中：名前の番号の処理が無いか，登録より後に作られていれば飛ばし，他は判定しない（PC の停止で空の登録が残る）
         except OSError: continue
         if not isinstance(o, dict) or str(o.get("sessionId") or "").lower() != s: continue
@@ -748,7 +765,7 @@ def _acct_other(acct):
     """今のアカウント（~/.claude.json）が印のアカウント acct と違うと確かめられたときだけ True"""
     try:
         import hashlib
-        oa = (json.load(open(os.environ.get("AROS_CLAUDE_JSON") or os.path.join(HOME, ".claude.json"), encoding="utf-8")).get("oauthAccount") or {})
+        oa = (_jr(os.environ.get("AROS_CLAUDE_JSON") or os.path.join(HOME, ".claude.json")).get("oauthAccount") or {})
         return bool(oa.get("accountUuid")) and hashlib.md5(f"{oa['accountUuid']}|{oa.get('organizationUuid')}".encode()).hexdigest()[:8] != acct
     except Exception: return False
 

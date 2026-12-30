@@ -164,6 +164,16 @@ def run_limited(cmd, text, limit):
         err.seek(0); return rc, err.read().decode("utf-8", "replace")
 
 
+def mem_short():
+    """メモリが逼迫していれば理由の文，そうでなければ空．Codex は 1 本で約 1.1 GB を使い，12/31 は逼迫中に起動を繰り返して PC を枯渇させた．
+    線は AROS_REVIEW_MIN_GB > メモリの見張りの警告の線（既定 8 GB）．測れない時は止めない"""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import mem_guard as g
+        free, total = g.commit_free_gb(); lim = g.num(os.environ.get("AROS_REVIEW_MIN_GB"), g.thresholds(total)[0])
+    except Exception: return ""
+    return f"査読しない：メモリの逼迫（コミットの余裕 {free:.1f} GB．{lim:.0f} GB 以上が要る）．再試行を繰り返さず，余裕が戻ってから起動する" if free < lim else ""
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("src"); ap.add_argument("--out", required=True)
     ap.add_argument("--focus", default="研究・開発の基盤としての目的の達成度と正しさ"); ap.add_argument("--model")
@@ -178,6 +188,8 @@ def main():
     except OSError as e: print(f"査読しない：前回の結果を退けられない（{e}）"); return 4  # 置けない場所なら，長い査読を始める前に止める
     exe = shutil.which("codex")  # 前回の結果を退けた後に確かめる：ここで終わっても，前回の結果を今回のものと取り違えない（チャットの査読 A16-H07）
     if not exe: print("Codex が無い（npm i -g @openai/codex の後 codex login）"); return 4
+    short = mem_short()
+    if short: print(short); return 8
     rc, err = run_limited([exe, "login", "status"], "", 120)  # 応答しない時に待ち続けない（A16-H09）
     if rc is None: print("Codex のログインの確認が 120 秒で終わらない"); return 4
     if rc != 0: print("Codex が未ログイン（codex login）"); return 4
