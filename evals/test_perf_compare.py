@@ -71,9 +71,9 @@ with tempfile.TemporaryDirectory() as d:  # (k) 重みを丸めずに比べる�
 src = open(os.path.join(ROOT, "aros.py"), encoding="utf-8").read()
 ide = "<ide_opened_file>The user opened the file e:\\x\\a.py in the IDE.\nThis may or may not be related.</ide_opened_file>"
 mach = [ide + "AROS テーマ「x」（E:\\y）の続き．", ide + "\n" + ide + " 前の会話（1234abcd）は Claude Code のアカウントの切り替えで続けられなくなった",  # 擬似パス
-        "前の会話（1234abce）は利用制限で止まり，解除の後に", "前の会話は文脈が大きくなったため交代した．引継ぎ E:\\a を読み",  # 擬似パス
+        "前の会話（1234abce）は利用制限で止まり，解除の後に", "前の会話は文脈が大きくなったため交代した．引継ぎ E:\\a を読み", "（交代票 Rabcdef12）`python -X utf8 .aros/aros.py takeover Rabcdef12`", "（交代票 Aabcdef12）`python -X utf8 \"E:/x y/aros.py\" takeover Aabcdef12` の後に引継ぎ",  # 擬似パス
         "続きをお願いします。（利用制限が解けたので自動で再開した．keep-running の", "続きをお願いします．（利用制限の解除を常駐の監視が検知して", "続きをお願いします．（常駐の監視の自動送信：このテーマには作業票が残っているのに，会話が 25 分動いていない．次の作業票から確認を挟まず再開する．O1a2b3c4d）"]
-human = [ide + "この図を直して", "続きをお願いします。", "前の会話（abc）は良かった", "AROS にその指摘を送り付けて", ide + "前の会話は文脈が大きくなったため交代した，と書いてあるが本当か？ 前の会話（1234abcd）は Claude Code のアカウントの切り替え"]
+human = ["（交代票 Rabcdef12）は何のこと？", "（交代票 Rabcdef12）`python -X utf8 .aros/aros.py takeover` が毎回失敗する．原因を調べて", ide + "この図を直して", "続きをお願いします。", "前の会話（abc）は良かった", "AROS にその指摘を送り付けて", ide + "前の会話は文脈が大きくなったため交代した，と書いてあるが本当か？ 前の会話（1234abcd）は Claude Code のアカウントの切り替え"]
 chk("(l) 機械の固定の書き出しは IDE の文脈の塊の後でも機械と数え，人の発言（同じ語を本文に含むものを含む）は人と数える（AT18 の再調査 12/21）",
     all(P.AUTO.search(t) for t in mach) and not any(P.AUTO.search(t) for t in human) and not P.AUTO.search("見て " + mach[3]))
 h2 = ["AROS テーマ「x」の目安を見直して", "続きをお願いします．（利用制限という語の定義も説明して）", "前の会話（1234abcd）は Claude Code のアカウントの切り替え，と書いてあるが本当か？",

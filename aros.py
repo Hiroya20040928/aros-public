@@ -1631,7 +1631,10 @@ def _rotation(root, prompt_head, extra=""):
             o = jload(q); a = time.time() - max(o.get("t", 0), o.get("accepted_t", 0))
             if (o.get("status") == "expired" and a > 86400) or (o.get("status") == "accepted" and a > 8 * 86400): os.remove(q)
         except Exception: pass
-    prompt = (f"{prompt_head}最初に `python -X utf8 \"{rec['aros']}\" takeover {tag}` を実行して引継ぎを受領する（受領まで他の道具は拒否される．続行の印は受領の処理が移し，置く必要があれば出力が告げるので，別の命令をつながない）．{extra}（交代票 {tag}）").strip()
+    # 2027-01-01：新しい会話が毎回読む文なので，命令 1 つにした（旧 313〜655 字）．進め方は受領の出力とテーマの CLAUDE.md が伝え，先に別の道具を使えば門が絶対パスの命令を返す．
+    # 先頭の「（交代票 TAG）」は，交代先の判定（ctx_guard.tag_in）・承認の偽装よけ・人の発言との区別（perf_compare・baseline の AUTO）が読む
+    ap = ".aros/aros.py" if root and me == os.path.join(root, ".aros", "aros.py") else f"\"{rec['aros']}\""  # 窓はテーマのフォルダで開く
+    prompt = f"（交代票 {tag}）`python -X utf8 {ap} takeover {tag}`{prompt_head}{extra}".strip()
     # 全体の締切を 1 つにする（監査 V13-M1）：呼び出しの Bash の timeout 600 秒より前に，画面の待ち・送信・受領の待ち・失効の処理まで終える
     t0 = time.time(); deadline = t0 + float(os.environ.get("AROS_ROTATE_DEADLINE", "570"))
     sw = min(t0 + float(os.environ.get("AROS_SCREEN_WAIT", "300")), deadline - 440)  # 窓の切替（最長約 145 秒）・送信（1 回目の確認 130 秒と打ち直し 1 回で最長約 200 秒．監査 merge20261223-10e）・受領の待ち（最低 90 秒）を残す（監査 V14-M2）
@@ -2410,8 +2413,8 @@ def takeover(tag):
         cm = os.path.join(root, "CLAUDE.md"); nw = rtext(os.path.join(root, "management", "NOW.md"))
         if _now_imported(root):  # 開始時に読み込み済みの NOW を再掲しない（票 24：文脈の重複）．変わり得る要対処だけ示す
             k = nw.find("\n## 要対処")
-            out.append("現在の状況・前回の引継ぎは開始時に CLAUDE.md が読み込んだ management/NOW.md のとおり（再掲しない）．" + ("\n\n## " + nw[k:].split("\n## ", 2)[1] if k >= 0 else ""))
-        else: out.append(nw)
+            out.append("現在の状況・前回の引継ぎは開始時に CLAUDE.md が読み込んだ management/NOW.md のとおり（再掲しない）．確認を挟まず次の一手に着手する．" + ("\n\n## " + nw[k:].split("\n## ", 2)[1] if k >= 0 else ""))
+        else: out.append(nw + "\n確認を挟まず次の一手に着手する．")
     if not kp["left"] and kp["put"]: jupdate(rp, lambda o: o.__setitem__("fin", True))  # ここまで済んだ印．移し残しがあれば，受領のやり直しを通す
     return "\n".join(out)
 
@@ -7161,7 +7164,7 @@ def _pid_alive(pid):
 def rotate_file(path):  # AROS のテーマでない会話の交代
     path = os.path.abspath(path)
     if not os.path.isfile(path) or time.time() - os.path.getmtime(path) > 1800: raise Refuse("30 分以内に書いた引継ぎのファイルを指定する")
-    tag, r = _rotation(None, f"前の会話は文脈が大きくなったため交代した．引継ぎ {path} を読み，作業フォルダ {os.getcwd()} で確認を挟まず次の一手に着手する．")
+    tag, r = _rotation(None, f" の後に引継ぎ {path} を読み，{os.getcwd()} で確認を挟まず続ける．")
     if r.get("status") == "reserved": return f"予約（交代票 {tag}．画面が使えない）．常駐の監視が画面の復帰で送る．この会話は作業を続け，引継ぎ {path} を更新し続ける"
     return f"成立（交代票 {tag}）．この会話の道具は以後拒否される．続行の印は受領の処理が扱ったので，道具を使わず一行で報告して応答を終える"
 
@@ -7170,11 +7173,9 @@ def rotate(root, extra=""):
     hp = os.path.join(root, "management", "HANDOFF.md")
     if not os.path.exists(hp) or time.time() - os.path.getmtime(hp) > 1800 or "- 次の一手：" not in rtext(hp):
         raise Refuse("先に aros.py handoff で引継ぎを書く（30 分以内の引継ぎの項が要る）")
-    head_ = (f"AROS テーマ「{jload(pj_path(root))['title']}」（{root}）の続き．前の会話は文脈が大きくなったため交代した．"
-             f"現在の状況と前回の引継ぎは，このフォルダの CLAUDE.md が開始時に読み込む management/NOW.md にある（読み直さない）．確認を挟まず次の一手に着手する．")
     try: write_now(db(root), root, fresh=True)  # 新しい会話が開始時に読む NOW から旧い会話向けの交代の節を除く（票 24）
     except Exception: pass
-    try: tag, r = _rotation(root, head_, extra)
+    try: tag, r = _rotation(root, "", extra)
     except BaseException as ex:  # Refuse 以外の例外・中断でも巻き戻す（監査 1fc4955-低5）
         me = str(caller_session() or "").lower()
         # 自分の受領待ちの票を失効させる（pending のまま残すと NOW の交代の節が戻らない．監査 1fc4955 再-中1）．
