@@ -159,16 +159,18 @@ import time as _tm
 RD = os.path.join(base, "state", "rotations")
 def rot_start(env_extra):
     return subprocess.Popen([PYX, "-X", "utf8", A, "-p", TB, "rotate"], env=dict(os.environ, **env_extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
-def pending_tag(timeout=90):  # 12/26：CPU 100 % の時に 20 秒では票が現れず，後の試験が None で落ちた
+def pending_tag(timeout=1800):  # 12/26：CPU 100 % の時に 20 秒では票が現れず，後の試験が None で落ちた
     end = _tm.time() + timeout
     while _tm.time() < end:
+        dead = pr.poll() is not None  # 票を見る前に確かめる：発行の直後に終わった場合も票を読んでから判断する
         for f in (os.listdir(RD) if os.path.isdir(RD) else []):  # 票（*.json）だけ読む：錠 _issue.lock は PID の整数で，読むと AttributeError（Codex 監査）
             if not f.endswith(".json"): continue
             try: o = json.load(open(os.path.join(RD, f), encoding="utf-8"))
             except (OSError, ValueError): continue
             if isinstance(o, dict) and o.get("status") == "pending": return f[:-5]
+        if dead: raise SystemExit(f"不合格 交代の命令が票を出さずに終わった：{pr.communicate()}")  # 待ち続けず理由を出す（2027-01-01）
         _tm.sleep(0.3)
-pr = rot_start({"AROS_SESSION": "old-sess", "AROS_ROTATE_WAIT": "4"}); o, e = pr.communicate(timeout=300)
+pr = rot_start({"AROS_SESSION": "old-sess", "AROS_ROTATE_WAIT": "4"}); o, e = pr.communicate(timeout=3600)
 t("交代先が受領しなければ交代は未成立で，交代票は失効（査読 A03・B12）", pr.returncode == 2 and "未成立" in e and all(json.load(open(os.path.join(RD, f), encoding="utf-8"))["status"] == "expired" for f in os.listdir(RD) if f.endswith(".json")), e)
 _ex = [f[:-5] for f in os.listdir(RD) if f.endswith(".json")][0]; _gn = os.path.join(base, "state", "ctx_guard"); os.makedirs(_gn, exist_ok=True)
 _np = os.path.join(_gn, "old-sess.n"); open(_np, "w").write("1"); _xt = json.load(open(os.path.join(RD, _ex + ".json"), encoding="utf-8"))["expired_t"]
@@ -180,14 +182,15 @@ _now = _tm.time(); json.dump({"tag": "Ridle0001", "from": "idle-sess", "status":
 _ip = os.path.join(_gn, "idle-sess.n"); open(_ip, "w").write("1"); os.utime(_ip, (_now - 1200, _now - 1200))
 _r3 = subprocess.run([PYX, "-X", "utf8", A, "takeover", "Ridle0001"], env=dict(os.environ, AROS_SESSION="idle-new"), capture_output=True, text=True, encoding="utf-8", errors="replace")
 json.dump({"tag": "Ridle0002", "from": "busy-sess", "status": "expired", "t": _now - 3000, "expired_t": _now - 2900}, open(os.path.join(RD, "Ridle0002.json"), "w", encoding="utf-8"))
-_bp = os.path.join(_gn, "busy-sess.n"); open(_bp, "w").write("1"); os.utime(_bp, (_now - 60, _now - 60))
+_bp = os.path.join(_gn, "busy-sess.n"); open(_bp, "w").write("1"); os.utime(_bp, (_tm.time(),) * 2)
 _r4 = subprocess.run([PYX, "-X", "utf8", A, "takeover", "Ridle0002"], env=dict(os.environ, AROS_SESSION="busy-new"), capture_output=True, text=True, encoding="utf-8", errors="replace")
 t("失効した交代票：交代元が失効の後に動いても，10 分以上止まっていれば受領し，動いていれば拒む（12/15 R0187ef45：交代元が別の交代を試して止まり，手で送った指示文の受領が拒まれた）", _r3.returncode == 0 and _r4.returncode == 2, (_r3.stderr, _r4.stderr))
 json.dump({"tag": "Ridle0003", "from": "idle-sess", "status": "expired", "t": _now - 3100, "expired_t": _now - 3000}, open(os.path.join(RD, "Ridle0003.json"), "w", encoding="utf-8"))
 _r5 = subprocess.run([PYX, "-X", "utf8", A, "takeover", "Ridle0003"], env=dict(os.environ, AROS_SESSION="idle-new2"), capture_output=True, text=True, encoding="utf-8", errors="replace")
 t("失効した交代票：交代元が別の票で既に交代していれば受領を拒む（二重の交代先を作らない．監査 V10-S1）", _r5.returncode == 2 and "既に交代" in _r5.stderr, _r5.stderr)
 for _f in ("Ridle0001.json", "Ridle0002.json", "Ridle0003.json"): os.remove(os.path.join(RD, _f))
-pr = rot_start({"AROS_SESSION": "old-sess2", "AROS_ROTATE_WAIT": "30"}); tag = pending_tag()
+run("-p", TB, "handoff", "済み", "未解決", "次の一手")  # 過負荷では前の引継ぎから 30 分を超え，本体が交代を正しく拒否する（12/31 の配布前検査）
+pr = rot_start({"AROS_SESSION": "old-sess2", "AROS_ROTATE_WAIT": "3600", "AROS_ROTATE_TOTAL": "3600", "AROS_ROTATE_DEADLINE": "3600"}); tag = pending_tag()
 sys.path.insert(0, os.path.join(os.path.dirname(A), "env")); import ctx_guard as G
 import io, contextlib
 def gate(ev, sid, tool, inp, tp=""):
@@ -201,10 +204,10 @@ gate("PreToolUse", "long-sess", "Bash", {"command": "echo " + "x" * 3000 + " && 
 t("門の命令の記録：2000 字を超える複合命令でも末尾の aros.py の呼び出しを残す（12/15 受領で会話を特定できなかった）", json.load(open(os.path.join(base, "state", "calls", "long-sess.json"), encoding="utf-8"))["cmd"].endswith("takeover Rzz"))
 NT = os.path.join(base, "new.jsonl"); open(NT, "w", encoding="utf-8").write(json.dumps({"type": "user", "message": {"content": f"続き（交代票 {tag}）"}}, ensure_ascii=False) + "\n")
 t("門：交代先は受領まで読み取りと takeover 以外を拒否（査読 A05）", '"deny"' in gate("PreToolUse", "new-sess", "Edit", {"file_path": "x"}, NT) and gate("PreToolUse", "new-sess", "Read", {"file_path": "x"}, NT) == "" and gate("PreToolUse", "new-sess", "Bash", {"command": f"python aros.py takeover {tag}"}, NT) == "")
-r = subprocess.run([PYX, "-X", "utf8", A, "takeover", tag], env=dict(os.environ, AROS_SESSION="old-sess2"), capture_output=True, text=True, encoding="utf-8", errors="replace")
+r = subprocess.run([PYX, "-X", "utf8", A, "takeover", tag], env=dict(os.environ, AROS_SESSION="old-sess2", AROS_ROTATE_TOTAL="3600"), capture_output=True, text=True, encoding="utf-8", errors="replace")
 t("交代元は自分の交代票を受領できない", r.returncode == 2, r.stderr)
-r = subprocess.run([PYX, "-X", "utf8", A, "takeover", tag], env=dict(os.environ, AROS_SESSION="new-sess"), capture_output=True, text=True, encoding="utf-8", errors="replace")
-o, e = pr.communicate(timeout=300)
+r = subprocess.run([PYX, "-X", "utf8", A, "takeover", tag], env=dict(os.environ, AROS_SESSION="new-sess", AROS_ROTATE_TOTAL="3600"), capture_output=True, text=True, encoding="utf-8", errors="replace")
+o, e = pr.communicate(timeout=3600)
 t("交代先の takeover で交代が成立し，記録が残る（査読 A03）", r.returncode == 0 and pr.returncode == 0 and "成立" in o and any("成立" in str(x) for x in json.load(open(os.path.join(TB, ".aros", "project.json"), encoding="utf-8")).get("rotations", [])), (r.stderr, e))
 t("門：受領の後は交代元の道具を拒否し，印の削除と状況の参照だけ通す（査読 A04・A05）", '"deny"' in gate("PreToolUse", "old-sess2", "Bash", {"command": "ls"}) and '"deny"' in gate("PreToolUse", "old-sess2", "Edit", {"file_path": "a"}) and gate("PreToolUse", "old-sess2", "Bash", {"command": "rm E:/x/keep-running"}) == "" and '"deny"' in gate("PreToolUse", "old-sess2", "Bash", {"command": "rm E:/x/keep-running; rm -rf /"}) and gate("PreToolUse", "new-sess", "Edit", {"file_path": "a"}) == "")  # 擬似パス（公開の走査の対象外）
 os.makedirs(os.path.join(base, "state", "ctx_guard"), exist_ok=True); open(os.path.join(base, "state", "ctx_guard", "big.ctx"), "w").write(str(G.limits({})[1] + 10000)); open(os.path.join(base, "state", "ctx_guard", "big.n"), "w").write("1")

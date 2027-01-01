@@ -524,7 +524,11 @@ def fast(raw):
 def paused_why(th, tool, inp, mode):
     """停止中のテーマで拒否する道具なら理由，通すなら None（主管と内部エージェントで同じ判定を使う．チャットの査読 A16-H04）"""
     if not th or tool in READ_TOOLS or mode != "block": return None
-    pj = jl(os.path.join(th, ".aros", "project.json"), {}) or {}
+    try: pj = _jr(os.path.join(th, ".aros", "project.json"))
+    except (FileNotFoundError, NotADirectoryError, ValueError): pj = {}  # 不在・書式の破損では，直す道具を締め出さない
+    except Exception:  # 在るのに読めない時に通さない（票 56）
+        return None if only_sh(tool, inp) else "[AROS] テーマの状態（.aros/project.json）を読めず，停止中かどうかを確かめられない．同じ道具をもう一度実行する．続くなら `aros.py status` で確かめる．"
+    pj = pj if isinstance(pj, dict) else {}
     if pj.get("state") != "paused" or only_sh(tool, inp): return None
     return f"[AROS] テーマは停止中（{pj.get('paused_why', '')}）．ユーザーが再開を指示するまで書き込み・実行をしない（再開は aros.py resume）．"
 
@@ -569,8 +573,8 @@ def sess_live(sid, quiet=120):
     for n in names:
         if not n.endswith(".json"): continue
         try: o = _jr(os.path.join(d, n))
-        except ValueError: o = {"sessionId": s, "pid": n[:-5], "bad": 1}  # 空・書き換えの途中：名前の番号の処理が無いか，登録より後に作られていれば飛ばし，他は判定しない（PC の停止で空の登録が残る）
-        except OSError: continue
+        except FileNotFoundError: continue
+        except (ValueError, OSError): o = {"sessionId": s, "pid": n[:-5], "bad": 1}  # 空・書き換えの途中・読めない（票 56）：名前の番号の処理が無いか，登録より後に作られていれば飛ばし，他は判定しない（PC の停止で空の登録が残る）
         if not isinstance(o, dict) or str(o.get("sessionId") or "").lower() != s: continue
         try: pid = int(o.get("pid") or 0)
         except (TypeError, ValueError): return None
@@ -849,6 +853,62 @@ def quota_block(raw):
     return True
 
 
+MEM_BG = ("Monitor", "Workflow")  # 常に背景で処理を起動する道具（独立監査 1-重大1）
+MEM_TOLD_S = 600  # 逼迫の知らせの間隔（設計値：1 回約 150 トークン）
+
+
+def mem_gate(raw):
+    """_mem_gate の失敗（記録を書けない等）で，後の門を飛ばさない（独立監査 1-中3）"""
+    try: return _mem_gate(raw)
+    except Exception: return False
+
+
+def _mem_gate(raw):
+    """票 58（12/31 の枯渇：全会話が手を引かず，背景の処理を起動し続けて PC が操作不能になった）．線はメモリの見張り（mem_guard.py）の警告の線．
+    1. 余裕が線を下回る間，シェルの背景の実行（run_in_background）・Monitor（背景でシェルを動かす）・Workflow（内部エージェントを並べる）を拒否する．起動の直前に実測する．測れない時は通す．
+    2. 監視の記録（mem.json．20 秒ごとに書かれる．3 分以内のもの）で余裕が線を下回れば，主管に 10 分に 1 回知らせ，線の 1.5 倍へ戻れば 1 回知らせる．拒否したら True"""
+    if field(raw, b"hook_event_name") != "PreToolUse": return False  # 応答文の中の語で Stop に反応しない（独立監査 1-中2）
+    tn = field(raw, b"tool_name")
+    if tn in MEM_BG or b'"run_in_background"' in raw:
+        _imp(); j = json.loads(raw.decode("utf-8", "replace") or "{}"); tool, inp = j.get("tool_name") or "", j.get("tool_input") or {}
+        if tool in MEM_BG or tool in SHELLS and str(inp.get("run_in_background")).lower() == "true" and not only_sh(tool, inp, *STOP_OK):
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import mem_guard as g
+                free, total = g.commit_free_gb(); lim = g.thresholds(total)[0]
+            except Exception: free = lim = 0
+            finally: sys.path.pop(0)
+            if free < lim:
+                deny(f"[メモリの見張り] コミットの余裕 {free:.1f} GB が {lim:g} GB 未満なので，背景の処理（{tool}）を起動しない．再試行を繰り返さない．自分が起動した背景の処理のうち要らないものを止め，読み書きなどの軽い作業を進める．"
+                     f"待つだけなら前面の sleep 100 を使う．この門が開くのは {lim:g} GB だが，すぐ逼迫へ戻らないよう，{lim * 1.5:g} GB 以上に戻ってから 1 つだけ起動する．")
+                return True
+    if b'"agent_id"' in raw: return False
+    import time
+    p = os.path.join(STATE, "mem.json"); told = os.path.join(D, sid_b(field(raw, b"session_id")) + ".mem"); b = rd(p, b"")
+    try:
+        num = lambda k: float(b.split(b'"' + k + b'":', 1)[1].split(b",", 1)[0].split(b"}", 1)[0])
+        if not 0 <= time.time() - os.path.getmtime(p) < 180: return False
+        free, lim = num(b"commit_free_gb"), 2 * num(b"min_commit_gb")
+    except (OSError, ValueError, IndexError): return False  # 監視が書いていない・null
+    try: t = os.path.getmtime(told)
+    except OSError: t = None
+    s = b.split(b'"search": "', 1)[1].split(b'"', 1)[0] if b'"search": "' in b else b""
+    pids = lambda x: {y.split("（".encode(), 1)[0].strip() for y in x.split(b"PID ")[1:]}
+    old = pids(rd(told, b"")) if t is not None and time.time() - t < MEM_TOLD_S else set()
+    if free < lim and (t is None or time.time() - t >= MEM_TOLD_S or pids(s) - old):  # 知らせの後に載った検索は 10 分を待たない（載るまで 2 分以上かかる．0.5.25 の監査 中1）
+        wr(told, b"1" + b"".join(b" PID " + x for x in sorted(pids(s) | old)))
+        m = (f"[メモリ逼迫] コミットの余裕 {free:.1f} GB（{lim:g} GB 未満）．重い処理（内部エージェント・Codex の査読・試験・背景の処理・大きい Python）を新しく起動せず，自分が起動したものを止める．"
+             + ("いまは軽い読み書きだけにする．" if free < lim * 0.625 else "") + f"{lim * 1.5:g} GB 以上に戻ったら 1 つずつ再開する．")
+        if s: m += f"大きなメモリを持つ検索が残っている：{s.decode('utf-8', 'replace')}．自分が起動したものなら止める．ほかの会話のものは持ち主へ知らせる．"
+    elif t is not None and free >= lim * 1.5:
+        try: os.remove(told)
+        except OSError: return False
+        m = f"[メモリ] コミットの余裕が {free:.1f} GB に戻った．重い処理は，起動の直前ごとに余裕を測り，1 つずつ再開する．"
+    else: return False
+    if _PACE: _PACE[-1] += "\n" + m  # 1 回の出力に 1 つだけ添えられる
+    else: _PACE.append(m)
+    return False
+
+
 def main():
     try: _main()
     finally:
@@ -860,6 +920,7 @@ def _main():
     raw = _RAW = sys.stdin.buffer.read()
     if quota_block(raw): return
     if pace_block(raw): return
+    if mem_gate(raw): return
     if b'"Stop"' in raw:  # 事象の名前は JSON を読んで決める（応答文に PreToolUse の語があっても取りこぼさない．監査 V24-H2）
         _imp(); j = json.loads(raw.decode("utf-8", "replace") or "{}")
         if j.get("hook_event_name") == "Stop": ja_reply(j); return

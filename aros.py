@@ -83,6 +83,7 @@ def _cfg_refresh(log=None):
         if log is not None: log.append(f"設定 {CONFIG_PATH} を読み直せない（{type(new).__name__}）：旧い設定のまま続ける")
         _CFG_MT[0] = mt; return
     _CFG_MT[0] = mt; CFG.clear(); CFG.update(new)
+    global MIN_COMMIT_GB; MIN_COMMIT_GB = _min_commit()  # 門（mem_guard）は設定をすぐ読む．知らせの線をそろえる（独立監査 3-低2）
     if log is not None: log.append("設定の変更を検出：読み直した")
 
 
@@ -784,13 +785,20 @@ def drift(c, root):
         if last:
             try:
                 g = subprocess.run(["git", "-C", root, "log", f"--since={last}", "--format=%cI %s", "--", ".", ":(exclude)management", ":(exclude).aros", ":(exclude)reports/STATUS_latest.md"],
-                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
-                if g.returncode != 0 and "not a git repository" not in (g.stderr or ""):
-                    out.append(f"逸脱の検知（票に結び付かない作業）が働かない：git の失敗 {(g.stderr or '').strip()[:80]}")
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, env={**os.environ, "LC_ALL": "C"})  # 下の判定は英語の文面による
+                empty = "does not have any commits" in (g.stderr or "")  # commit が 0 件の倉庫には数える対象が無い（監査 L4）．枝の参照が消えた倉庫も同じ文面なので，ほかの枝か操作の記録に commit があれば告げる（0.5.25 の監査 低2）
+                if empty:
+                    h = subprocess.run(["git", "-C", root, "rev-list", "-n1", "--all", "--reflog"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, env={**os.environ, "LC_ALL": "C"}); empty = h.returncode == 0 and not h.stdout.strip()
+                if g.returncode != 0 and not empty and "not a git repository" not in (g.stderr or ""):
+                    out.append(f"逸脱の検知（commit と票の対応）が働かない：git の失敗 {(g.stderr or '').strip()[:80]}")
                 ts = [x for x in (g.stdout.splitlines() if g.returncode == 0 else []) if x.strip()
                       and not re.search(r"票\s*\d+|監査|査読", x.split(" ", 1)[1] if " " in x else "")  # 票・監査に結び付けた commit は数えない（監査：done の直後の直しの誤検知）
                       and datetime.datetime.fromisoformat(x.split(" ", 1)[0]).astimezone().replace(tzinfo=None).isoformat(timespec="seconds") > last]
-            except (OSError, subprocess.TimeoutExpired, ValueError): ts = []
+            except (OSError, subprocess.TimeoutExpired, ValueError) as e:  # 黙って 0 件にすると，過負荷の間の検知漏れが「逸脱なし」に見える（LESSON-029）
+                ts = []; up = os.path.abspath(root); repo = lambda d: os.path.isfile(os.path.join(d, ".git")) or os.path.exists(os.path.join(d, ".git", "HEAD"))  # HEAD の無い .git は git も倉庫と認めない（中身の無い残骸で誤検知した）
+                while not repo(up) and os.path.dirname(up) != up: up = os.path.dirname(up)
+                if not isinstance(e, FileNotFoundError) or repo(up):  # git も倉庫も無い PC では調べる対象が無い（監査 中2）
+                    out.append(f"逸脱の検知（commit と票の対応）が働かない：{'git log が 30 秒で終わらない（PC の負荷．後で drift をやり直す）' if isinstance(e, subprocess.TimeoutExpired) else type(e).__name__ + ' ' + str(e)[:80]}")
             if len(ts) >= DRIFT_COMMITS:
                 out.append(f"票に結び付かない作業：着手中の票が無いまま，最後の票の操作（{last}）の後に commit {len(ts)} 件．要求に結び付く票を add・start してから続ける")
     for r in c.execute("""select l.task,t.title,count(*) n from log l join task t on t.id=l.task where l.event in ('fail','stalled','unstall')
@@ -2448,8 +2456,8 @@ def _sess_live(sid, quiet=120):
     for n in names:
         if not n.endswith(".json"): continue
         try: o = jload(os.path.join(d, n))
-        except ValueError: o = {"sessionId": s, "pid": n[:-5], "bad": 1}  # 空・書き換えの途中：名前の番号の処理が無いか，登録より後に作られていれば飛ばし，他は判定しない（PC の停止で空の登録が残る）
-        except OSError: continue
+        except FileNotFoundError: continue
+        except (ValueError, OSError): o = {"sessionId": s, "pid": n[:-5], "bad": 1}  # 空・書き換えの途中・読めない（票 56）：名前の番号の処理が無いか，登録より後に作られていれば飛ばし，他は判定しない（PC の停止で空の登録が残る）
         if not isinstance(o, dict) or str(o.get("sessionId") or "").lower() != s: continue
         try: pid = int(o.get("pid") or 0)
         except (TypeError, ValueError): return None
@@ -4577,6 +4585,9 @@ def _tscon_log(m):
 
 
 RES_F = os.path.join(STATE_DIR, "resource.json")
+MEM_F = os.path.join(STATE_DIR, "mem.json")
+MEM_S = 20  # 余裕の記録の間隔（秒．設計値：読む側の期限 180 秒の 1/9）
+_MEM_TH = None
 _RES = {}
 RES_KEEP = {"code.exe", "code", "claude.exe", "claude", "opera.exe", "explorer.exe", "conhost.exe", "openconsole.exe", "windowsterminal.exe",
             "chrome.exe", "msedge.exe", "firefox.exe", "chrome", "firefox"}  # 利用者が触れる窓・会話そのものは下げない（ブラウザ：監査 V19-L4）
@@ -4791,6 +4802,52 @@ def _resource_tick(st, log, now_t=None):
     except Exception: pass
 
 
+SEARCH_EXE = {"grep.exe", "egrep.exe", "fgrep.exe", "rg.exe", "find.exe", "findstr.exe", "sed.exe", "awk.exe", "gawk.exe", "sort.exe", "grep", "rg", "find", "sed", "awk", "gawk", "sort"}
+_SEARCH = {"t": -1e9, "v": ""}
+
+
+def big_searches(procs=None, tnow=None, min_mb=500.0, age_s=120.0):
+    """長く動き大きなメモリを持つ検索の一覧の文（無ければ空）．2027-01-01：時間切れで止めた検索の grep 2 本が残り，巨大な 1 行の JSON で 3.8 GB を持って余裕を 6.1 GB へ落とした（票 60）．
+    親が居ないことは条件にしない：Git Bash の子は正常でも親の番号が消えた処理を指す（実測 5 本中 4 本）．見つけるだけで終わらせない"""
+    import psutil
+    tnow = time.time() if tnow is None else tnow; o = []
+    for p in psutil.process_iter(["name"]) if procs is None else procs:
+        n = (p.info["name"] or "").lower()
+        if n not in SEARCH_EXE: continue
+        try: m = p.memory_info(); mb = getattr(m, "private", m.rss) / 2 ** 20; ct = p.create_time()
+        except (psutil.Error, OSError): continue
+        if mb >= min_mb and tnow - ct >= age_s: o.append((mb, f"{n.removesuffix('.exe')} PID {p.pid}（{mb / 1024:.1f} GB，{datetime.datetime.fromtimestamp(ct):%H:%M} 開始）"))
+    return "，".join(x[1] for x in sorted(o, reverse=True)[:5])
+
+
+def _mem_save():
+    """コミットの余裕だけを測って書く．測れなければ null（古い値を今の値に見せない）．逼迫中は，大きなメモリを持つ検索を 1 分に 1 回数えて添える"""
+    try: g = commit_free_gb()
+    except Exception: g = None
+    s = ""
+    if g is not None and g < 2 * MIN_COMMIT_GB:
+        if time.time() - _SEARCH["t"] >= 60:
+            _SEARCH["t"] = time.time()
+            try: _SEARCH["v"] = big_searches()
+            except Exception: _SEARCH["v"] = ""  # 余裕の記録を止めない
+        s = _SEARCH["v"]
+    jsave(MEM_F, {"t": now(), "commit_free_gb": None if g is None else round(g, 2), "min_commit_gb": MIN_COMMIT_GB, "search": s})
+
+
+def _mem_bg():
+    """余裕の記録を専用の糸で書き続ける．門の知らせと停止フックが読む．
+    周回の中の見張り（resource.json）は，高負荷で 1 周が 353〜553 秒になる・走査が失敗すると途切れ，最も要る時に知らせが止まる（票 58 の独立監査 2-中1・中2）"""
+    global _MEM_TH
+    import threading
+    if _MEM_TH is not None and _MEM_TH.is_alive(): return
+    def run():
+        while True:
+            try: _mem_save()
+            except Exception: pass  # 書けない時は次で試す．読む側は 180 秒で古いとみなす
+            time.sleep(MEM_S)
+    _MEM_TH = threading.Thread(target=run, daemon=True, name="aros-mem"); _MEM_TH.start()
+
+
 def _resource_bg():
     """資源の見張りを背景の糸で回す（走査が CPU 逼迫時に 58 秒かかり，引き継ぎ・制限の解除の検知を止めた．監査 V19-M1）．
     前回が終わっていなければ待たずに戻る．記録は _RES_LOG に積み，例外は resource.json に残す（監査 V19-L3）"""
@@ -4801,9 +4858,10 @@ def _resource_bg():
         try: _RES.pop("error", None); _resource_tick({}, _RES_LOG)  # 成功した周回の書き込みに前回の error を残さない（監査 V23-L2）
         except Exception as e:
             _RES["error"] = [now(), f"{type(e).__name__}: {e}"]
+            # 余裕は測れていないので null にする：古い値のまま更新時刻だけ新しくすると，門と停止フックが今の値と読む（票 58 の独立監査 1-中4）
             try: cur = jload(RES_F) if os.path.exists(RES_F) else {}  # jload は引数 1 つ（2 つ渡して必ず失敗し，error が残らなかった．監査 V23-M1）
             except Exception: cur = {}
-            try: jsave(RES_F, dict(cur if isinstance(cur, dict) else {}, error=_RES["error"]))
+            try: jsave(RES_F, dict(cur if isinstance(cur, dict) else {}, commit_free_gb=None, error=_RES["error"]))
             except Exception as e2: print(f"{now()} 資源の見張りの失敗を記録できない：{type(e2).__name__}: {e2}", file=sys.stderr)
     _RES_TH = threading.Thread(target=run, daemon=True, name="aros-resource"); _RES_TH.start()
 
@@ -4938,10 +4996,11 @@ def _watch_mutex():
 
 
 def _watch_holder():
-    """pid ファイルが指す，生きている監視の pid（自分を含む）．居なければ 0．pid ファイルは監視の権利証で，最後に書いた 1 本だけが周回する：旧い監視は周回の前に読んで，別の監視の名なら終わり，新しい監視は書いた後に前の持ち主の終わりを待つ（監査 43-重大1・44-重大1〜3）"""
+    """pid ファイルが指す，生きている監視の pid（自分を含む）．居なければ 0，読めなければ None．pid ファイルは監視の権利証で，最後に書いた 1 本だけが周回する：旧い監視は周回の前に読んで，別の監視の名なら終わり，新しい監視は書いた後に前の持ち主の終わりを待つ（監査 43-重大1・44-重大1〜3）"""
     p = os.path.join(STATE_DIR, "account_watch.pid")
-    try: h = int(open(p).read()); mt = os.path.getmtime(p)
-    except (OSError, ValueError): return 0
+    try: h = int(rtext(p)); mt = os.path.getmtime(p)
+    except (FileNotFoundError, ValueError): return 0
+    except OSError: return None  # 在るのに読めない：持ち主なしとみなすと監視が 2 本になる（票 56）
     if h == os.getpid(): return h
     if h <= 0 or not _pid_alive(h): return 0
     c = _proc_created(h); return 0 if c and (not c[0].startswith("py") or c[1] > mt + 2) else h  # 終わった監視の pid を別の処理が使っている
@@ -4960,6 +5019,7 @@ def _watch_claim(free=False):
                 time.sleep(0.1)
         try:
             prev = _watch_holder()
+            if prev is None: return None
             if not (free and prev and prev != os.getpid()): write_atomic(p, str(os.getpid()))
             return prev
         finally:
@@ -5010,15 +5070,15 @@ def account_watch(once=False, interval=None):
                 if not _pid_alive(int(par)): par = None  # 旧い監視が居ないのに mutex が在る：もう 1 回だけ確かめ，他の監視なら譲る
                 time.sleep(0.5)
         prev = _watch_claim(free=not take); end = time.time() + 1800
-        if prev is None: print(f"{now()} 監視の権利証の錠を取れない：始めない", file=sys.stderr); return "権利証の錠を取れない"
+        if prev is None: print(f"{now()} 監視の権利証の錠を取れないか，権利証を読めない：始めない", file=sys.stderr); return "権利証の錠を取れないか，権利証を読めない"
         if not take and prev and prev != os.getpid(): return "既に動いている"  # 別の Windows セッションの監視（監査 46-中3）
         while (prev and prev != os.getpid() and _pid_alive(prev) or not _watch_run()) and time.time() < end:  # 前の持ち主は，次の周回の前に pid ファイルを読んで終わる．それまで周回を始めない．固まっていれば 30 分で始める（動き出しても周回の前に終わる）
             time.sleep(0.5)
-            if _watch_holder() not in (0, os.getpid()): return "別の監視が見張りを続けている"  # 旧い監視が続けると決めて書き戻したか，3 本目に替わった
+            if _watch_holder() not in (0, None, os.getpid()): return "別の監視が見張りを続けている"  # 旧い監視が続けると決めて書き戻したか，3 本目に替わった
         try:
             if not _raise_self(): print(f"{now()} 監視の優先度を通常に上げられない", file=sys.stderr)
         except Exception as e: print(f"{now()} 監視の優先度を通常に上げられない：{type(e).__name__}: {e}", file=sys.stderr)
-    st = {}
+    st = {}; blind = 0
     log = []
     def usage_():
         """使用率・書類・配分の段．停止と一時停止の印を見直し終えた時だけ，復旧の段がその印を信じてよい（監査 38・39・42 の重大1）"""
@@ -5033,7 +5093,7 @@ def account_watch(once=False, interval=None):
         except Exception as e: good = False; log.append(f"5 時間枠の配分で例外：{type(e).__name__}: {e}")
         tk("配分")
         if good: _BOOT["quota"] = True
-    if not once: _boot_since(); _watch_reload_if_changed(); _cwds_sync()  # 起動時の指紋を基準にする（監査 V15-B4）．作業フォルダの写しは，どの段が先に記録を開いても残るよう周回の前に用意する（票 42 の監査 低1）
+    if not once: _boot_since(); _watch_reload_if_changed(); _mem_bg(); _cwds_sync()  # 起動時の指紋を基準にする（監査 V15-B4）．作業フォルダの写しは，どの段が先に記録を開いても残るよう周回の前に用意する（票 42 の監査 低1）
     while True:
         if not once:
             hd = _watch_holder()
@@ -5046,10 +5106,20 @@ def account_watch(once=False, interval=None):
         lap = [("", time.monotonic())]; tk = lambda n: lap.append((n, time.monotonic()))
         try:
             try: st = jload(ACCT_F) if os.path.exists(ACCT_F) else {}  # 毎回読み直す（手動の実行と状態を共有する．監査 V11-H1）
-            except Exception:  # 破損していれば退避して続ける（監査 V11-H3）
+            except FileNotFoundError: st = {}
+            except ValueError:  # 破損していれば退避して続ける（監査 V11-H3）
                 try: os.replace(ACCT_F, ACCT_F + ".broken")
                 except OSError: pass
                 st = {}
+            except Exception as e:  # 読めないだけ（置き換えの最中・メモリ不足）で中身は在る：退避すると復旧の列と停止の状態を失う（票 56）
+                if once: raise
+                blind += 1
+                if blind == 1 or blind % 20 == 0: print(f"{now()} 監視の状態を読めない（{type(e).__name__}．続けて {blind} 回）：読めるまで周回を飛ばす", file=sys.stderr)
+                time.sleep(interval)
+                try: _watch_reload_if_changed()  # 飛ばす間も，直した版への起動し直しと引き継ぎは進める
+                except Exception as e2: print(f"{now()} 監視の起動し直しの失敗：{type(e2).__name__}: {e2}", file=sys.stderr)  # 外側の受け側へ出すと，空の状態を書いて中身を失う（独立監査 3-低1）
+                continue
+            else: blind = 0
             _cfg_refresh(log)  # 設定の変更（閾値など）を監視の起動し直し無しで効かせる
             late = once or not _BOOT["quota"] and time.monotonic() - _BOOT["t"] > BOOT_S  # 復旧を先にする期限を過ぎた：長い復旧の段に入る前に使用率を見る（監査 38・39・42 の中7）
             if late: usage_()
@@ -6187,7 +6257,7 @@ def _watch_reload_if_changed():
     if prep:  # 準備中の子がある：周回ごとに 1 回だけ見て，済むまで旧版が mutex を持ったまま見張りを続ける（監査 39-重大3）
         child, h, end = prep["child"], prep["h"], 0
         if child.poll() is None and time.time() < prep["end"]:
-            try: ready_ = open(rf).read().strip() == str(child.pid)
+            try: ready_ = rtext(rf).strip() == str(child.pid)
             except OSError: ready_ = False
             if not ready_: return
             release(); end = time.time() + 60  # 子は起動を終えて待っている：mutex を渡せば直ちに pid を書く
@@ -7232,7 +7302,10 @@ def _min_commit_default():  # 下限は容量に比例（全体の 8 %，2〜4 G
     return 4.0 if not t else max(2.0, min(4.0, 0.08 * t))
 
 
-MIN_COMMIT_GB = _first_num(_min_commit_default(), AROS_MIN_COMMIT_GB=os.environ.get("AROS_MIN_COMMIT_GB"), min_commit_gb=CFG.get("min_commit_gb"))
+def _min_commit(): return _first_num(_min_commit_default(), AROS_MIN_COMMIT_GB=os.environ.get("AROS_MIN_COMMIT_GB"), min_commit_gb=CFG.get("min_commit_gb"))
+
+
+MIN_COMMIT_GB = _min_commit()
 
 
 def lease(res, limit, ttl_min, holder):
@@ -7650,7 +7723,7 @@ def _release_check():
             try:
                 if open(lk, encoding="utf-8").read().strip() == str(os.getpid()): os.utime(lk)  # 2 時間を超える走行の錠を，別の実行に古いとみなさせない
             except OSError: pass
-            print(f"{now()} {'合格' if r[0] == 0 else '不合格'} {n}", file=sys.stderr, flush=True)
+            print(f"{now()} {'合格' if r[0] == 0 else '不合格'} {n}" + ("" if r[0] == 0 else f"（終了コード {r[0]}）\n{r[1]}"), file=sys.stderr, flush=True)  # 途中で止めても不合格の理由が残るよう，その場で書く（2027/01/01：test_audit45 の理由を失った）
         return r
     def run1(t):
         try:

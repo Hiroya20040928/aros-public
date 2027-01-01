@@ -192,7 +192,7 @@ def main():
     if short: print(short); return 8
     rc, err = run_limited([exe, "login", "status"], "", 120)  # 応答しない時に待ち続けない（A16-H09）
     if rc is None: print("Codex のログインの確認が 120 秒で終わらない"); return 4
-    if rc != 0: print("Codex が未ログイン（codex login）"); return 4
+    if rc != 0: print("Codex が未ログイン（codex login）" if rc == 1 else f"Codex のログインの確認が異常終了した（終了コード {rc}）．未ログインとは限らない：メモリの逼迫を先に確かめる"); return 4
     if not os.path.exists(a.src): print(f"査読しない：対象が無い（{a.src}）"); return 7
     work = tempfile.mkdtemp(prefix="review_codex_")
     try: return review(a, exe, out, work)

@@ -221,7 +221,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     if shutil.which("node") and os.path.exists(kr):
         os.makedirs(os.path.join(w, ".claude"), exist_ok=True); open(os.path.join(w, ".claude", "keep-running"), "w").write(f"owner: {S1}\n")
         def stop():
-            return subprocess.run(["node", kr], input=json.dumps({"session_id": S1, "cwd": w}), capture_output=True, text=True, encoding="utf-8", env=dict(os.environ), timeout=120).stdout  # 過負荷で node の起動が 30 秒を越えた（12/20）
+            return subprocess.run(["node", kr], input=json.dumps({"session_id": S1, "cwd": w}), capture_output=True, text=True, encoding="utf-8", env=dict(os.environ), timeout=1800).stdout  # 過負荷で node の起動が 30 秒を越えた（12/20）
         os.utime(hp, (time.time() - 2000,) * 2); A.jsave(m1, dict(json.load(open(m1, encoding="utf-8")), until=time.time() + 3600, t=time.time() - 10))
         chk("(m0) 引継ぎの前・猶予の内は止まれない（区切りで止める．監査 票23-低4）", '"block"' in stop())
         os.utime(hp, None); chk("(m1) 引継ぎの後は keep-running の印があっても止まれる", '"block"' not in stop())

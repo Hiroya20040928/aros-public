@@ -1,11 +1,11 @@
 """コミット（仮想メモリ）の余裕の見張り．Claude Code の hook（標準ライブラリのみ，常駐しない）．
 2026-12-14：コミットの上限（RAM 32 GB + ページファイル 19 GB）に達し，Claude Code の会話 3 つ・Codex・OneDrive が同時に落ちた（イベント 2004 が 4 回）．
-- PreToolUse（Agent）：余裕が BLOCK_GB 未満なら内部エージェントの起動を止める（exit 2 で理由をモデルに返す）．
+- PreToolUse（Agent）：余裕が WARN_GB 未満なら（12/31 ユーザー：8 GB 未満は新しく起動しない．前は BLOCK_GB）内部エージェントの起動を止める（exit 2 で理由をモデルに返す）．
 - SessionStart：余裕が WARN_GB 未満なら，メモリ逼迫と上位の消費者を文脈に入れる．
 Windows はコミットの余裕，Linux は MemAvailable＋空きスワップで測る．測れない OS（macOS など）では何もしない．
 閾値：環境変数 MEMGUARD_WARN_GB・MEMGUARD_BLOCK_GB > ~/.aros/config.json の min_commit_gb > 容量に比例した既定（全体の 8 %，2〜4 GB）．
 どの失敗でも作業を止めない（fail-open）．"""
-import ctypes, json, os, sys
+import ctypes, json, os, sys, time
 
 if os.name == "nt":
     import ctypes.wintypes as W
@@ -47,7 +47,7 @@ def review_cmd():
     """独立監査の道具の完全なパス．相対パスだけを示すと，他のテーマの会話が `find /` でディスク全体を探し，CPU を埋めた（12/27）"""
     c = []
     try:
-        h = json.load(open(os.environ.get("AROS_CONFIG") or os.path.join(os.path.expanduser("~"), ".aros", "config.json"), encoding="utf-8")).get("home")
+        h = config().get("home")
         if isinstance(h, str) and os.path.isabs(h): c.append(os.path.join(h, "env", "review_codex.py"))
     except Exception: pass
     c.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "review_codex.py"))
@@ -82,8 +82,14 @@ def top(n=4):  # tasklist は負荷時に 20 s を超えるので，OS の関数
 
 
 def config():
-    try: c = json.load(open(os.environ.get("AROS_CONFIG") or os.path.join(os.path.expanduser("~"), ".aros", "config.json"), encoding="utf-8"))
-    except Exception: c = {}
+    p = os.environ.get("AROS_CONFIG") or os.path.join(os.path.expanduser("~"), ".aros", "config.json"); c = {}
+    for i in range(11):  # 置き換えの最中の拒否を約 0.5 秒まで読み直す．すぐに既定の値へ落とさない（票 56）
+        try:
+            with open(p, encoding="utf-8") as f: c = json.load(f)
+            break
+        except PermissionError:
+            if i < 10: time.sleep(0.05)
+        except Exception: break
     return c if isinstance(c, dict) else {}
 
 
@@ -148,7 +154,7 @@ def main():
     if mode == "agent":
         cap = int(num(os.environ.get("AROS_MAX_AGENTS"), config().get("max_agents"), 4))
         def room():
-            r = commit_free_gb(); return (r[0], thresholds(r[1])[1]) if r else None
+            r = commit_free_gb(); return (r[0], max(thresholds(r[1]))) if r else None
         no = reserve(cap, room)
         if no and no[0] == "錠":
             print("資源の確認：他の会話の確認が終わらず，内部エージェントの本数を確かめられない．もう一度起動するか，この会話で直列に処理する．", file=sys.stderr); sys.exit(2)
@@ -161,7 +167,7 @@ def main():
         return
     free, total = r; WARN_GB, BLOCK_GB = thresholds(total)
     if mode == "agent" and no:
-        print(f"メモリの見張り：コミットの余裕 {free:.1f} GB（上限 {total:.0f} GB）が {BLOCK_GB:.0f} GB 未満のため，内部エージェントの起動を止めた（起動待ち {no[2]} 本の分 {no[2] * AGENT_GB:.1f} GB を余裕から引いて比べる）．"
+        print(f"メモリの見張り：コミットの余裕 {free:.1f} GB（上限 {total:.0f} GB）が {max(WARN_GB, BLOCK_GB):.0f} GB 未満のため，内部エージェントの起動を止めた（起動待ち {no[2]} 本の分 {no[2] * AGENT_GB:.1f} GB を余裕から引いて比べる）．"
               f"PC 全体が上限に達すると全ての会話が落ちる（12/14 に発生）．この会話の中で直列に処理する．{how_audit()}", file=sys.stderr)
         sys.exit(2)
     if mode == "start" and free < WARN_GB:

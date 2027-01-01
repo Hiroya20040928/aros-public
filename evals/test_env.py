@@ -48,8 +48,8 @@ def main():
     heavy = [m for m in ("json", "subprocess", "re", "tempfile") if re.search(rf"\|\s*{m}$", imp, re.M)]
     check("短い出力の門は json・subprocess などを読み込まない（速度の余裕では拾えない import の回帰を直接見る．監査 V17-1）", not heavy, heavy)
     ts.sort(); bare.sort()
-    # 余裕 0.2 s は素の起動が約 0.2 s の時の値．負荷で素の起動が延びれば門の分も同じ割合で延びる（12/31 の並走：門 1.875・起動 1.323）ので，起動の 1 倍まで許す
-    check("短い出力の門は空のスクリプトの実行 + 0.2 s（起動が 0.2 s を超える時は起動の 1 倍）以内（中央値．交互に測る）", ts[2] <= bare[2] + max(0.2, bare[2]), f"門 {ts[2]:.3f} 起動 {bare[2]:.3f}")
+    # 余裕 0.2 s は素の起動が約 0.2 s の時の値．負荷で素の起動が延びれば門の分も同じ割合で延びる（12/31 の並走：門 1.875・起動 1.323）ので，起動の 0.6 倍まで許す（実測は 0.42 倍）
+    check("短い出力の門は空のスクリプトの実行 + 0.2 s（起動が 0.2 s を超える時は起動の 0.6 倍）以内（中央値．交互に測る）", ts[2] <= bare[2] + max(0.2, 0.6 * bare[2]), f"門 {ts[2]:.3f} 起動 {bare[2]:.3f}")
     body = "\n".join(f"行 {i} 値={i * 7 % 13} 日本語の混じった行" for i in range(1500))
     big = dict(base, tool_use_id="b", tool_response={"stdout": body, "stderr": "警告：末尾", "interrupted": False})
     r, _ = run(json.dumps(big), root)
