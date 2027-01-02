@@ -1087,7 +1087,7 @@ def check(c, root, run_tests=True):
     probs = []; pj = jload(pj_path(root))
     if CFG.get("home") and os.path.normcase(os.path.abspath(root)) == os.path.normcase(os.path.abspath(CFG["home"])):  # 届け出は本体のテーマだけに出す
         probs += [f"不具合の届け出 {o['id']}（{o.get('t')}，{os.path.basename(str(o.get('cwd') or ''))}）：{o['text'][:200]}．内容は他の会話の報告として確かめてから直し，`issue-done {o['id']} <処置>`" for o in issues_open()[:5]]
-        probs += gate_py_probs() + list(filter(None, [_py_cfg_prob()]))
+        probs += gate_py_probs() + list(filter(None, [_py_cfg_prob(), _watch_task_prob()]))
     ch = os.path.join(root, "governance", "CHARTER.md"); t = open(ch, encoding="utf-8").read()
     kinds = {x.get("kind") for x in pj.get("approvals", [])}  # 一度も承認が無い＝雛形からの初回の記入（無断変更ではない）
     if kinds - {"charter", "requirements"}: kinds |= {"charter", "requirements"}  # 種類の無い・不明な古い記録は承認済みとみなし，厳しい側で検出する（監査 C24）
@@ -2295,7 +2295,7 @@ def _keep_move_all(frms, to, root, put=True):
         t = os.path.join(d, to); notes, have = [], []
         for f in frms:
             try:
-                with open(os.path.join(d, f), encoding="utf-8", errors="replace") as h: x = "\n".join(l for l in h.read().splitlines() if not l.startswith("owner:")).strip()
+                with open(os.path.join(d, f), encoding="utf-8", errors="replace") as h: x = "\n".join(l for l in h.read().splitlines() if not l.startswith(("owner:", "wait:", "waiting:"))).strip()  # 待ちの行は交代元だけのもの
             except FileNotFoundError: continue
             except OSError as e: bad[f] = type(e).__name__; continue
             have.append(f)
@@ -2700,22 +2700,60 @@ def _kids_map():
     return m
 
 
-def _mcp_marks():
-    """設定（~/.claude.json）と，入っているプラグイン（.mcp.json）にある MCP の接続の起動の命令を見分ける語（汎用の実行役 python・cmd などは除く）．
+_MCP_GEN = {"python", "python3", "pythonw", "py", "pyw", "dotnet", "java", "javaw", "deno", "bun", "bunx", "perl", "ruby", "wscript", "cscript", "rundll32", "node", "npx", "uv", "uvx", "cmd", "powershell", "pwsh", "bash", "sh", "docker"}
+
+
+def _mcp_marks_live():
+    """(目印, 覚えてよい目印)．設定（~/.claude.json）と，入っているプラグイン（.mcp.json）にある MCP の接続の起動の命令を見分ける語（汎用の実行役 python・cmd などは除く）．
     12/28：同期されたプラグインの server-pdf を作業と数え，退いた会話を 1 本も終了できず，処理が 900 本を超えた"""
-    d = _jload_safe(os.environ.get("AROS_CLAUDE_JSON") or os.path.expanduser("~/.claude.json")); out = set()
+    d = _jload_safe(os.environ.get("AROS_CLAUDE_JSON") or os.path.expanduser("~/.claude.json")); out, keep = set(), set()
     pl = os.environ.get("AROS_PLUGINS_D") or os.path.expanduser("~/.claude/plugins"); ps = []
     for f in glob.glob(os.path.join(pl, "synced", "*", "*", ".mcp.json")) + glob.glob(os.path.join(pl, "cache", "*", "*", "*", ".mcp.json")):  # 公開の目録（marketplaces）と捨てた物（.trash）は読まない
         x = _jload_safe(f); x = x if isinstance(x, dict) else {}; x = x.get("mcpServers", x); ps.append(x if isinstance(x, dict) else {})
-    gen = {"python", "python3", "py", "node", "npx", "uv", "uvx", "cmd", "powershell", "pwsh", "bash", "sh", "docker"}
     for m in [d.get("mcpServers")] + [p.get("mcpServers") for p in (d.get("projects") or {}).values() if isinstance(p, dict)] + ps:
-        for v in (m or {}).values():
+        for v in (m.values() if isinstance(m, dict) else ()):
             if not isinstance(v, dict): continue
-            for i, a in enumerate([v.get("command")] + list(v.get("args") or [])):
-                a = str(a or "").replace("\\", "/").lower()
-                if i == 0: a = re.sub(r"\.(exe|cmd|bat)$", "", a.rsplit("/", 1)[-1])
-                if len(a) >= 6 and not a.startswith("-") and a not in gen: out.add(a)
-    return out
+            ar = v.get("args"); ar = [str(a or "").replace("\\", "/").lower() for a in ar] if isinstance(ar, list) else []
+            c = re.sub(r"\.(exe|cmd|bat)$", "", str(v.get("command") or "").replace("\\", "/").lower().rsplit("/", 1)[-1])
+            out |= {a for a in [c] + ar if len(a) >= 6 and not a.startswith("-") and a not in _MCP_GEN}
+            keep |= _mcp_keep(c, ar)
+    return out, keep
+
+
+def _mcp_keep(c, ar):
+    """ファイルに覚えてよい目印：実行ファイルの名，スクリプトの絶対パス，npx・uvx のパッケージ名，python -m の部品名（「-m 名」の形のまま）だけ．引数には鍵・接続先・作業のフォルダも書かれるので，
+    他は覚えない（平文で残る．広い語は実の作業を接続と取り違える．票 66 の監査-重大1・中2）"""
+    out = {c} | {a for i, a in enumerate(ar) if re.fullmatch(r"([a-z]:)?/[^=?*\"<>|:]+\.(py|js|mjs|cjs|exe)", a) and not (i and ar[i - 1].startswith("--"))}
+    if re.fullmatch(r"(python[\d.]*w?|py)", c) and "-m" in ar[:-1]:
+        i = ar.index("-m"); s = next((j for j, a in enumerate(ar) if re.search(r"\.pyw?$", a)), i)  # スクリプトの後の -m は，そのスクリプトへの引数
+        if i <= s and re.fullmatch(r"[a-z_]\w*(\.\w+)*", ar[i + 1]): out.add("-m " + ar[i + 1])
+    fr = next((i for i, a in enumerate(ar[:-1]) if a == "--from"), None) if c in ("uvx", "uv") else None
+    if fr is not None and re.fullmatch(r"[a-z0-9][a-z0-9._-]*(\[[a-z0-9,._-]+\])?((==|@)[a-z0-9._-]+)?", ar[fr + 1]): out.add("--from " + ar[fr + 1])  # git+https://… は鍵を含み得るので覚えない
+    elif c in ("npx", "uvx"):
+        a = next((a for a in ar if a not in ("-y", "--yes", "-q", "--quiet")), "")  # 値を取る指定が先にあれば，次の語は鍵かもしれないので覚えない
+        if re.fullmatch(r"(@[a-z0-9._-]+/)?[a-z0-9][a-z0-9._-]*(@[a-z0-9._-]+)?", a): out.add(a)
+    gen = lambda a: re.fullmatch(r"python[\d.]+w?", b := re.sub(r"\.exe$", "", a.rsplit("/", 1)[-1])) or b in _MCP_GEN  # 実行役は絶対パスでも覚えない：登録を外した後に，同じ実行役で動く作業を接続と取り違える（監査 3-低6）
+    return {a for a in out if len(a) >= 6 and not gen(a)}
+
+
+MCP_MARK_DAYS = 14  # 登録を外した接続の目印を覚えておく日数（設計値：外す前に始まった会話が残り得る期間より長い）
+
+
+def _mcp_marks():
+    """今の登録の目印と，最近まで登録されていた接続の目印．登録を外しても，外す前に始まった会話の接続は動き続ける
+    （2027-01-01：colab-mcp と pc2 の登録を外すと，動作中の接続を作業と数え，退いた会話の自動終了が止まった）．
+    覚えは STATE_DIR/mcp_marks.json の {目印: 最後に登録を見た時刻}．読み書きに失敗しても今の登録の目印は返す．誤って覚えた目印は，このファイルの該当の行を消せば効かなくなる"""
+    live, keep = _mcp_marks_live(); f = os.path.join(STATE_DIR, "mcp_marks.json"); t = time.time()
+    def old():
+        o = _jload_safe(f); o = o if isinstance(o, dict) else {}
+        return {k: min(v, t) for k, v in o.items() if len(k) >= 6 and type(v) in (int, float) and v >= t - MCP_MARK_DAYS * 86400}  # 時計が戻った時の未来の時刻は，今とみなす
+    o = old()
+    if any(t - o.get(m, 0) > 3600 for m in keep):  # 新しい目印か，1 時間以上前の時刻がある時だけ書く
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            with locked(f, wait=1): o = {**o, **old(), **dict.fromkeys(keep, t)}; jsave(f, o)  # 終了の直前の照合の途中で長く待たない．書けなければ次の回に書く
+        except Exception as e: print(f"{now()} MCP の目印を覚えられない：{type(e).__name__}: {e}", file=sys.stderr)
+    return live | set(o)
 
 
 def _is_work(p, marks):
@@ -2809,6 +2847,7 @@ def retire_procs(kill=False, idle_s=3600.0):
     sd = os.environ.get("AROS_SESSIONS_D") or os.path.expanduser("~/.claude/sessions"); ret = _rot_retired(); out = []
     try: kids = _kids_map()
     except Exception: return ["調べられない：処理の一覧が取れない（psutil）"]
+    _mcp_marks()  # 終了の候補が無い回も，今の登録の目印を覚える（次の回までに登録が外れても見分けられる）
     for f in sorted(glob.glob(os.path.join(sd, "*.json"))):
         ok, why, i = _retire_check(f, ret, idle_s, time.time(), kids)
         if not ok: continue
@@ -4834,7 +4873,14 @@ def _mem_save():
             try: _SEARCH["v"] = big_searches()
             except Exception: _SEARCH["v"] = ""  # 余裕の記録を止めない
         s = _SEARCH["v"]
-    jsave(MEM_F, {"t": now(), "commit_free_gb": None if g is None else round(g, 2), "min_commit_gb": MIN_COMMIT_GB, "search": s})
+    ths = []  # 停止フックが「wait: mem」を通してよいテーマ：監視が後で起こせるものだけ（監査 3-中1）
+    try: L = [r["path"] for r in sdb().execute("select path from themes")]
+    except Exception: L = []
+    for r in L:
+        try:
+            if os.path.exists(pj_path(r)) and jload(pj_path(r)).get("state", "active") == "active": ths.append(r)
+        except Exception: continue  # 1 テーマの破損で，他のテーマの待ちを拒否させない（監査 4-低1）
+    jsave(MEM_F, {"themes": ths, "t": now(), "commit_free_gb": None if g is None else round(g, 2), "min_commit_gb": MIN_COMMIT_GB, "search": s})
 
 
 def _mem_bg():
@@ -4955,6 +5001,124 @@ def _retire_bg(tnow=None, every=None):
         _RETIRE["last"] = r
     _RETIRE["th"] = threading.Thread(target=run, daemon=True, name="aros-retire"); _RETIRE["th"].start()
     return True
+
+
+
+RELIEF_AWAY_S = 600.0   # 利用者の入力がこの秒数ない時だけ止める（資源の見張りの「離れている」と同じ線）
+RELIEF_HOLD_S = 60.0    # 逼迫がこの秒数続いた時だけ止める（一時的な山で止めない）
+RELIEF_EVERY_S = 1800.0  # 止めた後，次に止めるまでの間隔
+RELIEF_SHELL_CPU = 0.5  # エクスプローラーを起動し直す線：RELIEF_AWAY_S の平均で 1 コアの 50 %（設計値．平常時は 1 % 前後）
+RELIEF_DENY = RES_KEEP | {"python.exe", "pythonw.exe", "node.exe", "bash.exe", "pwsh.exe", "powershell.exe", "cmd.exe", "codex.exe", "ssh.exe", "winword.exe", "excel.exe", "powerpnt.exe",
+                          "fusion360.exe", "msmpeng.exe", "tailscaled.exe", "tailscale-ipn.exe", "anydesk.exe", "nxserver.bin", "nxnode.bin", "nxserver.exe", "nxnode.exe", "nxd.exe",
+                          "svchost.exe", "services.exe", "lsass.exe", "csrss.exe", "winlogon.exe", "wininit.exe", "smss.exe", "dwm.exe", "rdpclip.exe", "system", "registry", "googledrivefs.exe", "onedrive.exe", "aros_ramguard.exe"}
+_RELIEF = {"since": None, "next": 0.0, "th": None, "sh": None}
+
+
+def _relief_names():
+    """止めてよい常駐の名前（設定 relief_apps．利用者の承認の記録）．広すぎる型（* だけなど）は捨てる"""
+    v = CFG.get("relief_apps"); return [x.lower() for x in v if isinstance(x, str) and re.match(r"[^*?\[\]]{4,}", x)] if isinstance(v, list) else []
+
+
+def _mic_busy():
+    """マイクを使用中の処理の実行ファイル名（通話中のアプリを止めない）．読めなければ None"""
+    try:
+        import winreg
+        out = set(); b = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+        for sub in ("", "\\NonPackaged"):
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, b + sub) as k:
+                for i in range(winreg.QueryInfoKey(k)[0]):
+                    n = winreg.EnumKey(k, i)
+                    try:
+                        with winreg.OpenKey(k, n) as q:
+                            if winreg.QueryValueEx(q, "LastUsedTimeStop")[0] == 0 and winreg.QueryValueEx(q, "LastUsedTimeStart")[0]: out.add(n.replace("#", "\\").rsplit("\\", 1)[-1].lower())
+                    except FileNotFoundError: continue
+        return out
+    except (ImportError, OSError): return None
+
+
+def _relief_targets(names, procs, mic):
+    """procs＝[(pid, 名前, 実体)] のうち止めるもの．守る一覧に在る名前は，設定に書かれていても止めない．通話中のアプリを止めないため，守る一覧の外のものがマイクを使用中なら（Store 版は実行ファイル名で載らず，照らせない）何も止めない"""
+    import fnmatch
+    if mic is None: return []
+    if any(m not in RELIEF_DENY for m in mic): return []
+    return [p for p in procs if p[1] not in RELIEF_DENY and any(fnmatch.fnmatchcase(p[1], n) for n in names)]
+
+
+def _relief_tick(tnow=None, cf=None, idle=None):
+    """逼迫時に，使われていない常駐を自分で止める（2027-01-01 ユーザー「待ち続けても戻るものではないから、アクティブに制御していく」「我々以外のものを止めてもいい」．票 67）．
+    止めるのは設定 relief_apps の名前だけで，メモリ（余裕 8 GB 未満）か CPU の逼迫が 1 分続き，利用者の入力が 10 分ない時だけ．エクスプローラーは設定 relief_explorer が true で，入力の無い 10 分の平均で 1 コアの半分以上を使う時だけ起動し直す．
+    止めたものは account_watch.log に残る．始めた糸を返す"""
+    import threading
+    tnow = time.time() if tnow is None else tnow; names = _relief_names(); sh = CFG.get("relief_explorer") is True
+    if os.name != "nt" or not (names or sh) or (_RELIEF["th"] is not None and _RELIEF["th"].is_alive()): return None
+    idle = _idle_sec() if idle is None else idle; cf = commit_free_gb() if cf is None else cf
+    tight = (cf is not None and cf < RETIRE_TIGHT_GB) or _RES.get("cpu_p") is True
+    if not tight: _RELIEF["since"] = None
+    elif _RELIEF["since"] is None: _RELIEF["since"] = tnow
+    if idle < RELIEF_AWAY_S: _RELIEF["sh"] = None; return None
+    do = bool(names) and tight and tnow - _RELIEF["since"] >= RELIEF_HOLD_S and tnow >= _RELIEF["next"]
+    shell = sh and (_RELIEF["sh"] is None or tnow - _RELIEF["sh"][0] >= RELIEF_AWAY_S)
+    if not (do or shell): return None
+    if do: _RELIEF["next"] = tnow + RELIEF_EVERY_S
+    def run():
+        try:
+            if do: _relief_run(names, cf)
+            if shell: _relief_shell(tnow)
+        except Exception as e: _RES_LOG.append(f"常駐の解放で例外：{type(e).__name__}: {e}")
+    _RELIEF["th"] = threading.Thread(target=run, daemon=True, name="aros-relief"); _RELIEF["th"].start(); return _RELIEF["th"]
+
+
+def _relief_run(names, cf):
+    import psutil
+    P = {p.pid: p for p in psutil.process_iter(["name"]) if p.info["name"]}; n = {}; bad = {}
+    for pid, nm, p in _relief_targets(names, [(k, p.info["name"].lower(), p) for k, p in P.items() if k != os.getpid()], _mic_busy()):
+        if _idle_sec() < RELIEF_AWAY_S: break  # 途中で利用者が戻った
+        try: p.kill(); n[nm] = n.get(nm, 0) + 1  # psutil は pid の再利用を作成時刻で確かめてから終了する
+        except psutil.NoSuchProcess: pass
+        except Exception as e: bad[nm] = type(e).__name__
+    if n or bad:
+        time.sleep(3); a = commit_free_gb(); f = lambda v: "不明" if v is None else f"{v:.1f} GB"
+        _RES_LOG.append("使われていない常駐を止めた（逼迫．利用者の入力なし）：" + ("，".join(f"{k} {v} 本" for k, v in sorted(n.items())) or "なし") + ("．止められない：" + "，".join(f"{k}（{v}）" for k, v in sorted(bad.items())) if bad else "") + f"．余裕 {f(cf)} → {f(a)}")
+
+
+def _file_op_busy():
+    """ファイルの移動・複写の窓（OperationStatusWindow）が開いているか．確かめられなければ True（止めない側）"""
+    try:
+        import ctypes
+        return bool(ctypes.windll.user32.FindWindowW("OperationStatusWindow", None))
+    except Exception: return True
+
+
+def _relief_shell(tnow):
+    """エクスプローラーの CPU の使い過ぎ（入力の無い間の平均）を見て起動し直す．1 回目は測り始めるだけ．
+    全体が逼迫していなくても行う（1/1 ユーザー「エクスプローラーも CPU を食う時は再起動する」）．ファイルの移動・複写の途中は止めない（監査 3-中3）"""
+    import psutil
+    me = psutil.Process().username(); L = []
+    for p in psutil.process_iter(["name"]):
+        try:
+            if (p.info["name"] or "").lower() == "explorer.exe" and p.username() == me: t = p.cpu_times(); L.append((p, p.create_time(), t.user + t.system))
+        except psutil.Error: continue
+    was, _RELIEF["sh"] = _RELIEF["sh"], (tnow, {(p.pid, c): s for p, c, s in L})
+    if was is None: return
+    hot = [(p, (s - was[1][(p.pid, c)]) / max(1.0, tnow - was[0])) for p, c, s in L if (p.pid, c) in was[1]]; hot = [x for x in hot if x[1] >= RELIEF_SHELL_CPU]
+    if not hot or _idle_sec() < RELIEF_AWAY_S: return
+    if _file_op_busy(): _RES_LOG.append("エクスプローラーの CPU が高いが，ファイルの移動・複写の途中なので起動し直さない"); return
+    for p, _ in hot: p.kill()
+    _RELIEF["sh"] = None
+    for _ in range(6):  # 画面のシェルは Windows が利用者の権限で起動し直す
+        time.sleep(5); up = any((p.info["name"] or "").lower() == "explorer.exe" for p in psutil.process_iter(["name"]))
+        if up: break
+    how = ""
+    if not up:
+        how = "．自動で戻らないので起動した"
+        try: subprocess.Popen(["runas", "/trustlevel:0x20000", os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")], close_fds=True, env={k: v for k, v in os.environ.items() if k != "AROS_SESSION"}, creationflags=0x08000000)  # 監視は最上位の権限なので，そのまま起動すると利用者のアプリまで管理者の権限になる（監査 3-低8）
+        except OSError as e: how = f"．自動で戻らず，起動にも失敗した（{type(e).__name__}）"
+        else:
+            for _ in range(4):  # 起動の命令の終了は成功を意味しないので，処理の有無で確かめる（監査 4-低5）
+                time.sleep(5); up = any((p.info["name"] or "").lower() == "explorer.exe" for p in psutil.process_iter(["name"]))
+                if up: break
+            if not up: how = "．自動で戻らず，起動の命令の後も現れない：タスクマネージャーから explorer.exe を実行する"
+    _RES_LOG.append("エクスプローラーを起動し直した（CPU " + "，".join(f"{100 * u:.0f} %" for _, u in hot) + "．1 コアを 100 % とする）" + how)
 
 
 _STEP = {"d": None, "t": 0.0}  # 時間を測っている段の中の区切り {名: 秒の合計}
@@ -5168,6 +5332,7 @@ def account_watch(once=False, interval=None):
                 while _OFF_LOG: print(f"{now()} {_OFF_LOG.pop(0)}", file=sys.stderr)
                 _resource_bg()  # 背景の糸で回す（周回を止めない）
                 _retire_bg()  # 退いた会話の処理の終了（設定 retire_procs）
+                _relief_tick()  # 逼迫時に使われていない常駐を止める（設定 relief_apps・relief_explorer）
                 _shells_bg()  # 親の会話が終わった pwsh を数えて知らせる
                 while _RES_LOG: print(f"{now()} {_RES_LOG.pop(0)}", file=sys.stderr)  # 常駐の記録（account_watch.log）へ出す．log へ積むと出力されずに溜まった（監査 V22-M2）
             tk("公式と資源")
@@ -6241,9 +6406,103 @@ def _reserve_tick(st, log):
 _WATCH_TRY = {}  # 起動し直しに失敗した版 → 回数，"until" → 次に試す時刻
 
 
-def _watch_can_wait():
+_BOOT_M = (None, None)
+
+
+def _boot():
+    """監視の起動台本（~/.aros/env/watch_boot.py．配布前検査に合格した写し）を部品として読む．無い・この処理が本体か本体の写しでない時は None，在るのに読めない・壊れている時は False（1 回だけ知らせる）"""
+    global _BOOT_M
+    p = os.path.join(GATE_D, "watch_boot.py")
+    if not AROS_HOME or os.path.normcase(os.path.abspath(AROS_HOME)) not in (os.path.normcase(HERE), os.path.normcase(os.path.dirname(HERE))) or not os.path.isfile(p): return None
+    try:
+        import types
+        with open(p, "rb") as f: b = f.read()
+        if _BOOT_M[0] == b: m = _BOOT_M[1]  # 中身が同じ間は読み込んだ物を使う（周回ごとに呼ばれる）
+        else: m = types.ModuleType("watch_boot"); m.__file__ = p; exec(compile(b, p, "exec"), m.__dict__); _BOOT_M = (b, m)
+        if not (callable(getattr(m, "pick", None)) and callable(getattr(m, "main", None))): raise ValueError("pick か main が無い")
+        _WATCH_TRY.pop("boot", None); return m
+    except Exception as e:
+        w = f"{type(e).__name__}: {e}"
+        if _WATCH_TRY.get("boot") != w: _WATCH_TRY["boot"] = w; print(f"{now()} 監視の起動台本 {p} を読めない：{w}．直るまで，監視は今の版のまま起動し直さない（本体の `aros.py release-check` の合格で配り直される）", file=sys.stderr)
+        return False
+
+
+def _watch_target():
+    """監視が動かすべき aros.py のファイル．本体の木は編集の途中でも保存の直後に読まれ，未監査の自動終了が 4 時間動いた（LESSON-031）ので，
+    合格した版だけを返す．無ければ None．選び方は起動台本の pick の 1 か所だけに置く（親と子で選ぶ版が食い違わない）．台本の無い構成（公開版の利用者など）では，例外として，合格を確かめずに自分のファイルを返す"""
+    b = _boot()
+    if b is None: return os.path.abspath(__file__)
+    if b is False: return None  # 台本が壊れている間は選べない：起動し直さない
+    t = b.pick(AROS_HOME, SHARED, STATE_DIR); return t["file"] if t and t["why"] != "なし" else None
+
+
+def _allow_log(r):  # 許可の理由は，取り消しや次の許可の後も残す
+    with open(shared("watch_allow_log.jsonl"), "a", encoding="utf-8") as f: f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+
+def watch_allow(reason):
+    """緊急の戻し：本体の今の aros.py を，回帰試験の合格の前に監視へ読ませる．次の編集で指紋が変われば効力を失う．空の理由は取り消し"""
+    if not IS_BODY: raise Refuse("watch-allow は本体から実行する")
+    p = shared("watch_allow.json"); src = os.path.join(HERE, "aros.py")
+    if not reason:
+        try: os.remove(p); _allow_log({"clear": True, "t": now()})
+        except FileNotFoundError: pass
+        return "緊急の許可を取り消した．監視は合格した版へ戻る"
+    with open(src, "rb") as f: compile(f.read(), src, "exec")
+    r = {"sha": sha_norm(src), "version": body_version(), "reason": reason, "t": now()}; _allow_log(r); jsave(p, r)
+    return "本体の今の aros.py を監視に許した（次の編集で効力を失う）．理由を記録した：" + p
+
+
+def _watch_exec():
+    """aros.py account-watch として起動された時，起動台本があればそれに任せて True を返す（台本から動いている時と，台本の無い・壊れた構成では False．監視を 0 本にしないため自分で動く）"""
+    if globals().get("AROS_BOOT_SHA") or not _boot(): return False
+    import runpy; old = sys.argv[0]
+    try: runpy.run_path(os.path.join(GATE_D, "watch_boot.py"), run_name="__main__")
+    except SystemExit as e:
+        if e.code: raise
+    finally: sys.argv[0] = old
+    return True
+
+
+def _watch_task():
+    """タスク AROS_account_watch の (起動先が台本か, 実行ファイル)．タスクが無い・読めない時は None"""
+    if os.name != "nt": return None
+    try: r = subprocess.run(["schtasks", "/query", "/tn", "AROS_account_watch", "/xml"], capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError): return None
+    x = r.stdout.decode("mbcs", "replace"); g = lambda k: (re.findall(rf"<{k}>(.*?)</{k}>", x, re.S) or [""])[0]
+    return ("watch_boot.py" in g("Arguments"), g("Command")) if r.returncode == 0 and "<Exec>" in x else None
+
+
+def _watch_task_prob():
+    """起動先が本体の aros.py のままだと，ログオンのたびに，未監査の本体が台本より先に 1 度読み込まれる（票 63 の監査 2-中3）"""
+    b = os.path.join(GATE_D, "watch_boot.py"); t = _watch_task()
+    if t is None: return None
+    try:
+        with open(b, "rb") as f: compile(f.read(), b, "exec")
+    except (OSError, SyntaxError, ValueError) as e:  # 窓の無い起動なので，台本が無い・壊れていても何も残らずに監視が 0 本になる（監査 3-低7）
+        return f"監視のタスクが指す起動台本 {b} が無いか壊れている（{type(e).__name__}）：次の起動で監視が 0 本になる．本体で `aros.py release-check` に合格させて配り直す" if t[0] else None if isinstance(e, OSError) else f"起動台本 {b} が壊れていて（{type(e).__name__}），監視のタスクは未監査の本体を直接動かす．本体で `aros.py release-check` に合格させて配り直し，管理者の権限で `aros.py watch-task --apply` を実行する"  # 監査 4-低4
+    return None if t[0] else "監視のタスク AROS_account_watch の起動先が，起動台本 watch_boot.py でない．管理者の権限で `aros.py watch-task --apply` を実行する"
+
+
+def watch_task(apply=False):
+    """監視のタスクの起動先を，配布前検査に合格した起動台本へ替える．何度実行しても同じ結果になる．引き金・権限・作業フォルダは変えず，動いている監視も止めない"""
+    t = _watch_task(); boot = os.path.join(GATE_D, "watch_boot.py"); w = os.path.join(os.path.dirname(_py()), "pythonw.exe"); w = w if os.path.isfile(w) else _py()
+    if t is None: raise Refuse("タスク AROS_account_watch が無いか，読めない")
+    if t[0] and os.path.normcase(t[1]) == os.path.normcase(w): return f"済み：起動先は起動台本（{t[1]}）"
+    if not apply: return f"起動先は{'起動台本' if t[0] else '本体の aros.py'}（{t[1]}）．`watch-task --apply`（管理者の権限）で {w} と {boot} に替える"
+    if not _boot(): raise Refuse(f"起動台本 {boot} が無いか壊れている．本体の release-check の合格で配られる")
+    q = lambda s: "'" + s.replace("'", "''") + "'"
+    ps = ("$ErrorActionPreference='Stop'; $t=Get-ScheduledTask -TaskName AROS_account_watch; $a=$t.Actions[0]; $a.Execute=" + q(w) + "; $a.Arguments=" + q(f'-X utf8 "{boot}" account-watch') + "; Set-ScheduledTask -InputObject $t | Out-Null")
+    import base64
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.b64encode(ps.encode("utf-16-le")).decode()], capture_output=True, timeout=120, creationflags=subprocess.CREATE_NO_WINDOW)
+    t = _watch_task()
+    if r.returncode or not t or not t[0] or os.path.normcase(t[1]) != os.path.normcase(w): raise Refuse(f"起動先を替えられない（管理者の権限で実行する．終了コード {r.returncode}，今の起動先 {t}）")
+    return f"起動先を替えた：{w} と {boot}"
+
+
+def _watch_can_wait(src=None):
     """新しいファイルの版が，準備を知らせて待つ引き継ぎに対応しているか．古い版へ戻す時は，mutex を先に放す従来の引き継ぎを使う"""
-    try: return "AROS_WATCH_READY" in open(os.path.abspath(__file__), encoding="utf-8").read()
+    try: return "AROS_WATCH_READY" in open(src or os.path.abspath(__file__), encoding="utf-8").read()
     except (OSError, ValueError): return False
 
 
@@ -6267,13 +6526,19 @@ def _watch_reload_if_changed():
         del _WATCH_TRY["prep"]
     else:
         try:
-            h = sha_norm(os.path.abspath(__file__))
-            if _WATCH_SRC is None: _WATCH_SRC = h; return
+            if _WATCH_SRC is None: _WATCH_SRC = globals().get("AROS_BOOT_SHA") or sha_norm(os.path.abspath(__file__)); return  # 台本が実行した中身の指紋．後からファイルを読むと，その間の差し替えに気付けない
+            src = _watch_target()
+            if src is None:  # 合格した版が無い間は，今の版で動き続ける（票 63）
+                _WATCH_NEW = None
+                if not _WATCH_TRY.get("none"): _WATCH_TRY["none"] = True; print(f"{now()} 合格した版の aros.py が無い：今の版のまま動き続ける", file=sys.stderr)
+                return
+            _WATCH_TRY.pop("none", None)
+            h = sha_norm(src)
             if os.path.normcase(_py()) != os.path.normcase(sys.executable or _py()): h += "|" + _py()  # 設定 python が入った・Store 版で起動された：コードの更新と同じ手順で，Store 版でない Python へ移る（票 38 の監査-中1）
             if h == _WATCH_SRC: _WATCH_NEW = None; return
             if h in _WATCH_TRY and time.time() < _WATCH_TRY.get("until", 0): return  # 失敗した版は間を置いて試し直す（計 3 回まで）
             if _WATCH_NEW != h: _WATCH_NEW = h; return  # 次の周期も同じ指紋なら起動し直す
-            import py_compile; py_compile.compile(os.path.abspath(__file__), doraise=True, cfile=os.path.join(STATE_DIR, "aros_watch_check.pyc"))
+            import py_compile; py_compile.compile(src, doraise=True, cfile=os.path.join(STATE_DIR, "aros_watch_check.pyc"))
         except Exception: return  # 書き換えの途中・構文の誤りでは旧版のまま動き続ける
         old_ = _WATCH_TRY.get("child")  # 前の子が終わったと確かめるまで次を起動しない：残った mutex を他の監視の証拠と誤ると監視が 0 本になる（監査 38-重大1）
         if old_ is not None:
@@ -6282,13 +6547,14 @@ def _watch_reload_if_changed():
             except Exception: return
             del _WATCH_TRY["child"]
         print(f"{now()} {'使う Python の変更' if '|' in h else 'コードの更新'}を検出：起動し直す", file=sys.stderr)
-        env = {k: v for k, v in os.environ.items() if not k == "AROS_SESSION" or not v.startswith("acct-watch-")}; two = nt and _watch_can_wait()
+        env = {k: v for k, v in os.environ.items() if not k == "AROS_SESSION" or not v.startswith("acct-watch-")}; two = nt and _watch_can_wait(src)
         if two:
             env["AROS_WATCH_READY"] = str(os.getpid())
             try: os.remove(rf)  # 前の子の pid を今の子の準備と誤らない
             except OSError: pass
         else: release()
-        argv = [_py()] + list(sys.orig_argv[1:]) if hasattr(sys, "orig_argv") else [_py(), "-X", "utf8", os.path.abspath(__file__), "account-watch"]
+        boot = os.path.join(GATE_D, "watch_boot.py")  # 子は本体でなく台本から始める：壊れた・未監査の本体を 1 行も実行しない
+        argv = [_py(), "-X", "utf8", boot, "account-watch"] if _boot() else [_py()] + list(sys.orig_argv[1:]) if hasattr(sys, "orig_argv") else [_py(), "-X", "utf8", os.path.abspath(__file__), "account-watch"]
         base = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0); child = None
         for fl in ((base | 0x01000000, base) if nt else (0,)):  # タスクのジョブから外す（親の終了で子が終わらない．監査 V15-B3）．ジョブが許さなければ外さずに起動
             try: child = subprocess.Popen(argv, env=env, cwd=os.getcwd(), close_fds=True, creationflags=fl); break
@@ -6970,6 +7236,31 @@ def _pick_conv(E, gone):
     return top(live, lambda e: not _hidden(e[2], e[1])) or top(live or E, lambda e: True)
 
 
+STOP_WAIT_SLACK_S = 120.0  # 停止フックが印を書いた後に，その停止の最後の応答が記録へ書かれるまでの余裕
+
+
+def _wait_kind(sid, p):
+    """印の waiting: の行（停止フックが通した時刻 @秒 つき）が今も有効なら mem か user．通した後に発言があれば待ちは終わっている．
+    比べるのは行の時刻：印の更新時刻と比べると，再開した後にメモを足しただけで古い待ちが生き返る（監査 3-低5）"""
+    d = os.environ.get("AROS_KEEP_DIR") or (None if os.environ.get("AROS_STATE_DIR") else CFG.get("keep_dir"))
+    if not d: return None
+    try:
+        with open(os.path.join(d, str(sid)), encoding="utf-8", errors="replace") as h: m = re.findall(r"(?m)^waiting: (mem|user)\b.*@(\d+)[ \t\r]*$", h.read())
+        return m[-1][0] if m and (_last_talk(p) or 0) <= int(m[-1][1]) + STOP_WAIT_SLACK_S else None
+    except (OSError, ValueError, TypeError): return None
+
+
+def _stop_wait(sid, p):
+    """停止フックが「待ち」として止まることを許した会話か（票 65．印の waiting: の行）．user＝ユーザーの返答まで，mem＝余裕が下限の 3 倍（門の解除の線）へ戻るまで，新しい会話を開かない．
+    メモリの記録が 3 分より古い・読めない時は待たせない（監視の不具合で永久に止めない）"""
+    k = _wait_kind(sid, p)
+    if k != "mem": return k
+    try:
+        r = jload(MEM_F); ok = 0 <= time.time() - os.path.getmtime(MEM_F) < 180 and r["commit_free_gb"] < 3 * r["min_commit_gb"]
+        return "mem" if ok else None
+    except (OSError, ValueError, KeyError, TypeError): return None
+
+
 def orphan_targets(tnow=None):
     """票 29：稼働中のテーマで，続ける作業票があるのに，そのフォルダの会話の記録（内部エージェントも含む）が AROS_ORPHAN_S 秒（既定 20 分）以上どれも動いていないもの．
     12/22 テレメトリは rotate の偽の交代先（届け出 1be5ee3c）を信じて自ら止まり，監視は利用制限と受領待ちしか拾わないので 33 分放置された．
@@ -6988,7 +7279,7 @@ def orphan_targets(tnow=None):
         r = t["path"]
         try:
             if not os.path.exists(pj_path(r)) or jload(pj_path(r)).get("state", "active") != "active": continue
-            if not _theme_has_work(r): continue
+            work = _theme_has_work(r)
         except Exception: continue  # 1 テーマの破損で見張りを止めない
         E = _theme_entries(r, nf, rt_, convs)
         if not E: continue  # 記録が無いテーマ（まだ始めていない）は対象外
@@ -6998,11 +7289,14 @@ def orphan_targets(tnow=None):
         pend = _pending_all() if pend is None else pend
         mt, sid, p, cwd = _pick_conv(E, gone)
         if nf(r) in paced or any(e[1] in paced or e[1] in pend for e in E): continue
-        if _awaits_user(p): continue
-        out.append({"sid": sid, "jsonl": p, "cwd": r, "root": r, "quiet_s": int(tnow - last), "archived": _hidden(p, sid)})
+        if _awaits_user(p) or _stop_wait(sid, p): continue
+        mw = _wait_kind(sid, p) == "mem"
+        if not work and not mw: continue  # 作業票が無くても，メモリの回復を待って止まった会話は，回復したら起こす（監査 3-中1）
+        out.append({"sid": sid, "jsonl": p, "cwd": r, "root": r, "quiet_s": int(tnow - last), "archived": _hidden(p, sid), "mem": mw})
     return out
 
 
+ORPHAN_MEM_N = 12  # メモリの待ちが明けた再開の上限（1 日）．余裕が線の前後で揺れると正常な待ちが続くので，停滞の 3 回とは別に数える（設計値．監査 4-低3）
 ORPHAN_WIN_N = 6  # 窓の側の失敗を回数に数えない上限（1 日）．1 回に 8〜15 分を使うので，直らない窓を無制限には試さない（設計値）
 ORPHAN_ALIVE_S = 1800.0  # 試行からこの秒数より後にも発言があれば，その再開は成功していたとみなす（設計値：受領待ち 240 秒と孤立の検知 20 分より長く取る）
 
@@ -7022,8 +7316,9 @@ def _orphan_tick(st, log):
     for x in orphan_targets(tnow):
         if x["sid"] in lim_sids or _hung_hold(st, x["cwd"]): continue  # 利用制限の再開（_limit_tick）に任せる．固まった窓へ送らない
         o = O.get(os.path.normcase(x["root"])) or {"n": 0, "t": 0, "t0": tnow, "first": now()}
-        if o["n"] and (_last_talk(x["jsonl"]) or 0) > o.get("t", 0) + ORPHAN_ALIVE_S: o = {"n": 0, "t": 0, "t0": tnow, "first": now()}  # 再開の後に動き続けた会話の新しい停止は数え直す（12/23 灯火：7 時間動いた後の停止を，前日の 3 回の上限で放置した）
-        if o["n"] >= 3 or tnow < o.get("pf_next", 0) or tnow - o.get("t", 0) < float(os.environ.get("AROS_ORPHAN_RETRY_S", "3600")): continue
+        if (o["n"] or o.get("m")) and (_last_talk(x["jsonl"]) or 0) > o.get("t", 0) + ORPHAN_ALIVE_S: o = {"n": 0, "t": 0, "t0": tnow, "first": now()}  # 再開の後に動き続けた会話の新しい停止は数え直す（12/23 灯火：7 時間動いた後の停止を，前日の 3 回の上限で放置した）
+        kn, cap = ("m", ORPHAN_MEM_N) if x.get("mem") and o.get("sid") != x["sid"] else ("n", 3); o.setdefault(kn, 0)  # 同じ会話が再び選ばれたら前の再開は失敗なので，停滞の側で数える（監査 5-低A）
+        if o[kn] >= cap or tnow < o.get("pf_next", 0) or tnow - o.get("t", 0) < float(os.environ.get("AROS_ORPHAN_RETRY_S", "3600")): continue
         full = _quota_full()
         if full:  # 枠が満杯の間は新しい会話が応答できない：送らず，回数に数えない（12/27 テレメトリ2027 は 3 回を使い切り，枠が戻った後も再開されなかった）
             if st.get("orphan_full") != full: st["orphan_full"] = full; log.append(f"孤立したテーマの再開を待つ：{os.path.basename(x['root'])}（{full}）")
@@ -7031,9 +7326,9 @@ def _orphan_tick(st, log):
         st.pop("orphan_full", None)
         if gui_busy() or not screen_usable(): jsave(ACCT_F, st); return  # 画面が使えるまで待つ（次の周回．回数に数えない）
         O[os.path.normcase(x["root"])] = o
-        t_ = o["t"]; o["n"] += 1; o["t"] = tnow; jsave(ACCT_F, st); m = orphan_resume(x)
-        if _pf_held(m, o) or _gui_lost(m): o["n"] -= 1; o["t"] = t_
-        elif "記録が一度もできない" in m and "交代元の会話へ" not in m and o.get("w", 0) < ORPHAN_WIN_N: o["n"] -= 1; o["w"] = o.get("w", 0) + 1  # 窓の側の失敗：窓が直った後の再開の回数を残す．指示文が交代元へ入った時は窓が動いているので数える（監査 72-低3）（12/28 灯火は仮想メモリの不足で 3 回を使い切った）
+        t_, s_ = o["t"], o.get("sid"); o[kn] += 1; o["sid"] = x["sid"]; o["t"] = tnow; jsave(ACCT_F, st); m = orphan_resume(x)
+        if _pf_held(m, o) or _gui_lost(m): o[kn] -= 1; o["t"] = t_; o["sid"] = s_
+        elif "記録が一度もできない" in m and "交代元の会話へ" not in m and o.get("w", 0) < ORPHAN_WIN_N: o[kn] -= 1; o["sid"] = s_; o["w"] = o.get("w", 0) + 1  # 窓の側の失敗：窓が直った後の再開の回数を残す．指示文が交代元へ入った時は窓が動いているので数える（監査 72-低3）（12/28 灯火は仮想メモリの不足で 3 回を使い切った）
         jsave(ACCT_F, st); log.append(f"孤立したテーマを検知：{os.path.basename(x['root'])}（作業票があるのに会話が {x['quiet_s'] // 60} 分動いていない．最後の会話 {x['sid'][:8]}）→ {m}")
         return
     jsave(ACCT_F, st)
@@ -7516,7 +7811,7 @@ def detect(chatgpt=None):
                           "headless": "使わない（ユーザーが開いたスレッドだけで作業する）"}}
 
 
-GATES = ("ctx_guard.py", "mem_guard.py")  # 門：本体の作業ツリーでなく，回帰試験に合格した版の写し（~/.aros/env）を動かす（監査 A06）
+GATES = ("ctx_guard.py", "mem_guard.py", "watch_boot.py")  # 門：本体の作業ツリーでなく，回帰試験に合格した版の写し（~/.aros/env）を動かす（監査 A06）
 GATE_D = os.path.join(STATE_DIR, "env")
 
 
@@ -7755,6 +8050,7 @@ def _release_check():
         try: res["門の写しを更新"] = install_gates(os.path.join(HERE, "env"), g0) or "変更なし"  # 合格した版だけが全会話の門になる（記録より先に写す．監査 V05b-3）
         except Exception as e: ok = False; res["門の写しの失敗"] = str(e)[:300]
     jupdate_create(shared("releases.json"), lambda o: o.__setitem__(bv, {"ok": ok, "sha": sha0, "gates": g0, "t": now(), "tests": res}))
+    if ok: jupdate_create(shared("approved.json"), lambda o: o.__setitem__(sha0, {"version": bv, "t": now()}))  # 合格した指紋の消えない一覧（版ごとの記録は再検査で上書きされる）
     return ok, res
 
 
@@ -7874,6 +8170,11 @@ def main(a):
     if a[0] == "rotate-file":
         if len(a) < 2: raise Refuse("rotate-file <引継ぎのファイル>")
         print("交代：", rotate_file(a[1])); return 0
+    if a[0] == "watch-allow":
+        if len(a) < 2: raise Refuse('watch-allow "<理由>" | watch-allow --clear')
+        print(watch_allow("" if a[1] == "--clear" else a[1])); return 0
+    if a[0] == "watch-task": print(watch_task("--apply" in a)); return 0
+    if a[0] == "account-watch" and _watch_exec(): return 0
     if a[0] == "account-watch": print(account_watch(once="--once" in a)); return 0
     if a[0] == "usage":
         f = shared("usage_book.json"); b = _qload(f, None, _usage_ok) if os.path.exists(f) else None

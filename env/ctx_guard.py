@@ -346,7 +346,19 @@ def allowed_when_blocked(tool, inp, takeover_only=False):
         return only_sh(tool, inp, "takeover", "issue", "keep-rm", "keep-set") if takeover_only else only_sh(tool, inp)  # 受領できない時の届け出を止めない
     if takeover_only: return tool in READ_TOOLS
     if tool in WRITE_TOOLS: return bool(re.search(r"handoff|HANDOFF|引継", str(inp.get("file_path") or "")))
-    return tool in ("ExitPlanMode", "TaskStop")  # 交代の前に自分の背景の処理を止めるのは後片付け
+    return tool == "ExitPlanMode" or tidy_tool(tool, inp)  # 交代の前に自分の背景の処理と定時の合図を止めるのは後片付け
+
+
+TIDY = ("TaskStop", "CronDelete", "CronList")
+
+
+def tidy_tool(tool, inp):
+    """後片付けの道具か：背景の処理の停止，定時の合図の一覧と削除，それらの定義だけの読み込み，/loop の終了．
+    2027-01-02：交代した会話が CronDelete を拒否され，30 分ごとの合図が届き続けて利用枠を使った（届け出 dba272ee・bfc86409）"""
+    if tool == "ToolSearch":  # CronDelete などは定義を読み込むまで呼べない
+        m = re.fullmatch(r"\s*select:([\w\s,]+)", str(inp.get("query") or "")); q = [x.strip() for x in m.group(1).split(",")] if m else []
+        return bool(q) and all(x in TIDY + ("ScheduleWakeup",) for x in q)
+    return tool in TIDY or tool == "ScheduleWakeup" and inp.get("stop") is True
 
 
 _RAW = b""
@@ -523,7 +535,7 @@ def fast(raw):
 
 def paused_why(th, tool, inp, mode):
     """停止中のテーマで拒否する道具なら理由，通すなら None（主管と内部エージェントで同じ判定を使う．チャットの査読 A16-H04）"""
-    if not th or tool in READ_TOOLS or mode != "block": return None
+    if not th or tool in READ_TOOLS or tidy_tool(tool, inp) or mode != "block": return None  # 後片付けは停止中も通す：止めたテーマへ定時の合図が届き続けた（監査 3-低4）
     try: pj = _jr(os.path.join(th, ".aros", "project.json"))
     except (FileNotFoundError, NotADirectoryError, ValueError): pj = {}  # 不在・書式の破損では，直す道具を締め出さない
     except Exception:  # 在るのに読めない時に通さない（票 56）
@@ -620,7 +632,7 @@ def pre(j):
     rots = sorted(rotations(), key=lambda x: -(x[1].get("accepted_t") or 0))  # この会話からの受領済みの票が複数あれば（取り戻しの途中で別の会話へ移った），最後に受領された票で案内する
     for p, r in rots:  # 交代票
         if r.get("from") == sid and r.get("status") == "accepted":
-            ok = tool == "TaskStop" or only_sh(tool, inp, "status", "now", "check", "report", "list", "issue", "keep-rm", "reclaim")
+            ok = tidy_tool(tool, inp) or only_sh(tool, inp, "status", "now", "check", "report", "list", "issue", "keep-rm", "reclaim")
             if not ok:
                 try:  # 案内を選ぶだけの判定：例外でも下の拒否まで必ず進む（監査 0.5.18 の低4）
                     nx = [q for _, q in rots if q.get("from") == r.get("to") and q.get("status") == "accepted"]; half = [q for q in nx if q.get("reclaim_of") == r["tag"]]
@@ -628,7 +640,7 @@ def pre(j):
                 except Exception: gone = False
                 if gone:
                     return deny(f"[AROS] この会話の作業は交代票 {r['tag']} で会話 {str(r['to'])[:8]} へ移ったが，その会話の処理は動いていない（PC の再起動などで消えた）．ユーザーがこの会話に書いたのなら，`python -X utf8 \"{(r.get('aros') or 'aros.py')}\" reclaim {r['tag']}` を実行して担当を取り戻し，作業を続ける（別の命令をつながない）．常駐の監視の通知などで動いただけなら，何もせずに終える．")
-                return deny(f"[AROS] この会話の作業は交代票 {r['tag']} で新しい会話へ移った（{time.strftime('%H:%M', time.localtime(r.get('accepted_t', r['t'])))}）．二重の実行を防ぐため，この会話では道具を使わない（続行の印は受領の処理が扱う）．一行で報告して応答を終える．続行の印の削除・背景の処理の停止・不具合の届け出（aros.py issue）だけは通す．")
+                return deny(f"[AROS] この会話の作業は交代票 {r['tag']} で新しい会話へ移った（{time.strftime('%H:%M', time.localtime(r.get('accepted_t', r['t'])))}）．二重の実行を防ぐため，この会話では道具を使わない（続行の印は受領の処理が扱う）．一行で報告して応答を終える．定時の合図で動いたのなら，先に CronList と CronDelete（定義は ToolSearch の select:CronList,CronDelete で読む）でその合図を消す．続行の印の削除・背景の処理の停止・不具合の届け出（aros.py issue）だけは通す．")
         elif r.get("status") == "pending" and r.get("from") != sid and r["tag"] not in st.get("not_tags", []):
             tp = j.get("transcript_path") or ""
             if tag_in(tp, r["tag"]):
@@ -879,7 +891,7 @@ def _mem_gate(raw):
             finally: sys.path.pop(0)
             if free < lim:
                 deny(f"[メモリの見張り] コミットの余裕 {free:.1f} GB が {lim:g} GB 未満なので，背景の処理（{tool}）を起動しない．再試行を繰り返さない．自分が起動した背景の処理のうち要らないものを止め，読み書きなどの軽い作業を進める．"
-                     f"待つだけなら前面の sleep 100 を使う．この門が開くのは {lim:g} GB だが，すぐ逼迫へ戻らないよう，{lim * 1.5:g} GB 以上に戻ってから 1 つだけ起動する．")
+                     f"使用量が読めない処理は，AROS の本体の env/memcap.py <上限 GB> <命令> の中で，前面で走らせる．待つだけなら前面の sleep 100 を使う．この門が開くのは {lim:g} GB だが，すぐ逼迫へ戻らないよう，{lim * 1.5:g} GB 以上に戻ってから 1 つだけ起動する．")
                 return True
     if b'"agent_id"' in raw: return False
     import time
